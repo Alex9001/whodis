@@ -7,7 +7,7 @@ on:
       version:
         description: Version identity used by non-publishing preflight packages
         required: true
-        default: 2.5.5
+        default: 2.5.6
       publish:
         description: Publish verified assets to GitHub Releases (requires a pushed v-tag)
         required: true
@@ -50,12 +50,12 @@ jobs:
           - runner: ubuntu-22.04
             arch: amd64
             tool_arch: x86_64
-            linuxdeploy_sha256: 8aea8da0f7f7039d2a2cecb14657d752a222a5e1d3825caeef186c82f751cdd1
+            linuxdeploy_sha256: c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d
             qt_plugin_sha256: cfc1055b2b9dbc08412b579f20990b7b41a17b61beaa5847dc9477c96c9e9617
           - runner: ubuntu-22.04-arm
             arch: arm64
             tool_arch: aarch64
-            linuxdeploy_sha256: 5c1fddf96066891e829831cac0d84424690f3b22846c7f8f1bb9990a5c6c73f4
+            linuxdeploy_sha256: 620095110d693282b8ebeb244a95b5e911cf8f65f76c88b4b47d16ae6346fcff
             qt_plugin_sha256: d5b5a9020065cefda8c7af7c9500f686b23640eac50c88201a81752c6ee2e49c
     runs-on: ${{ matrix.runner }}
     steps:
@@ -75,7 +75,7 @@ jobs:
         run: |
           curl --fail --location --retry 3 --retry-all-errors \
             --output linuxdeploy \
-            "https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-${{ matrix.tool_arch }}.AppImage"
+            "https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20251107-1/linuxdeploy-${{ matrix.tool_arch }}.AppImage"
           curl --fail --location --retry 3 --retry-all-errors \
             --output linuxdeploy-plugin-qt \
             "https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/continuous/linuxdeploy-plugin-qt-${{ matrix.tool_arch }}.AppImage"
