@@ -7,7 +7,12 @@ on:
       version:
         description: Version identity used by non-publishing preflight packages
         required: true
-        default: 2.5.4
+        default: 2.5.5
+      publish:
+        description: Publish verified assets to GitHub Releases (requires a pushed v-tag)
+        required: true
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -16,11 +21,28 @@ env:
   GO_VERSION: 1.26.8
   GORELEASER_VERSION: v2.17.1
   SYFT_VERSION: v1.51.0
-  WHODIS_BUILD_VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}
+  WHODIS_BUILD_VERSION: ${{ inputs.publish && github.ref_name || inputs.version }}
 
 jobs:
+  validate-release-ref:
+    name: Validate manual release request
+    runs-on: ubuntu-latest
+    env:
+      RELEASE_PUBLISH: ${{ inputs.publish }}
+    steps:
+      - name: Require a version tag for publication
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$RELEASE_PUBLISH" == true ]] &&
+             { [[ "$GITHUB_REF_TYPE" != tag ]] || [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; }; then
+            echo "Dispatch publishing releases from a pushed version tag." >&2
+            exit 2
+          fi
+
   gui-linux:
     name: Build Linux GUI (${{ matrix.arch }})
+    needs: validate-release-ref
     strategy:
       fail-fast: false
       matrix:
@@ -149,6 +171,7 @@ jobs:
 
   gui-windows:
     name: Build Windows GUI (${{ matrix.arch }})
+    needs: validate-release-ref
     strategy:
       fail-fast: false
       matrix:
@@ -228,6 +251,7 @@ jobs:
 
   gui-macos:
     name: Build universal macOS GUI
+    needs: validate-release-ref
     runs-on: macos-15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -343,6 +367,7 @@ jobs:
 
   container-preflight:
     name: Verify multi-architecture OCI build
+    needs: validate-release-ref
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -460,7 +485,7 @@ jobs:
           echo 'Desktop packages are intentionally unsigned.'
           find .release-assets/gui -maxdepth 1 -type f -print
       - name: Prepare non-publishing preflight version
-        if: github.event_name == 'workflow_dispatch'
+        if: ${{ !inputs.publish }}
         shell: bash
         env:
           PREFLIGHT_VERSION: ${{ inputs.version }}
@@ -492,6 +517,8 @@ jobs:
             cli=dist gui=.release-assets/gui
       - name: Verify staged release identities and SBOMs
         shell: bash
+        env:
+          RELEASE_PUBLISH: ${{ inputs.publish }}
         run: |
           set -euo pipefail
           version=${WHODIS_BUILD_VERSION#v}
@@ -517,14 +544,14 @@ jobs:
             exit 1
           fi
           (cd dist && grep "  $(basename "$sbom_bundle")$" checksums.txt | sha256sum --check --strict -)
-          if [ "$GITHUB_EVENT_NAME" = push ]; then
+          if [ "$RELEASE_PUBLISH" = true ]; then
             version=${GITHUB_REF_NAME#v}
             cli=$(find dist -type f -path '*linux_amd64*/whodis' -print -quit)
             test -n "$cli"
             test "$("$cli" --version)" = "whodis $version"
           fi
       - name: Upload private preflight bundle
-        if: github.event_name == 'workflow_dispatch'
+        if: ${{ !inputs.publish }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: whodis-${{ inputs.version }}-release-preflight
@@ -535,7 +562,7 @@ jobs:
             scripts/install.ps1
           if-no-files-found: error
       - name: Attest release artifacts
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        if: inputs.publish && startsWith(github.ref, 'refs/tags/v')
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
@@ -551,7 +578,7 @@ jobs:
             scripts/install.sh
             scripts/install.ps1
       - name: Publish the already verified and attested files
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        if: inputs.publish && startsWith(github.ref, 'refs/tags/v')
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

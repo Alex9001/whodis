@@ -2,6 +2,7 @@ package whodis
 
 import (
 	"testing"
+	"time"
 
 	mdns "github.com/miekg/dns"
 )
@@ -23,5 +24,31 @@ func TestParentDNSZone(t *testing.T) {
 		if got := parentDNSZone(input); got != want {
 			t.Fatalf("parentDNSZone(%q) = %q, want %q", input, got, want)
 		}
+	}
+}
+
+func TestDNSSECSignatureCurrent(t *testing.T) {
+	inception := time.Date(2026, time.December, 7, 12, 0, 0, 0, time.UTC)
+	expiration := inception.Add(time.Hour)
+	signature := &mdns.RRSIG{
+		Inception:  uint32(inception.Unix()),
+		Expiration: uint32(expiration.Unix()),
+	}
+	for _, tc := range []struct {
+		name string
+		now  time.Time
+		want bool
+	}{
+		{"before inception", inception.Add(-time.Second), false},
+		{"at inception", inception, true},
+		{"inside interval", inception.Add(time.Minute), true},
+		{"at expiration", expiration, true},
+		{"after expiration", expiration.Add(time.Second), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := dnssecSignatureCurrent(signature, tc.now); got != tc.want {
+				t.Fatalf("signature current at %s = %t, want %t", tc.now, got, tc.want)
+			}
+		})
 	}
 }

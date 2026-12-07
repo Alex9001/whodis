@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	mdns "github.com/miekg/dns"
 )
@@ -22,6 +23,7 @@ type dnssecValidator struct {
 	options  DNSOptions
 	keys     map[string][]*mdns.DNSKEY
 	states   map[string]string
+	now      time.Time
 }
 
 func (provider *nativeDNSProvider) validateDNSSEC(ctx context.Context, response *mdns.Msg, resolver resolverSpec, options DNSOptions) (string, string) {
@@ -35,7 +37,7 @@ func (provider *nativeDNSProvider) validateDNSSEC(ctx context.Context, response 
 			}
 		}
 	}
-	validator := &dnssecValidator{provider: provider, resolver: resolver, options: options, keys: make(map[string][]*mdns.DNSKEY), states: make(map[string]string)}
+	validator := &dnssecValidator{provider: provider, resolver: resolver, options: options, keys: make(map[string][]*mdns.DNSKEY), states: make(map[string]string), now: time.Now().UTC()}
 	rrsets, signatures := signedAnswerSets(response)
 	if len(rrsets) == 0 || len(signatures) == 0 {
 		return "indeterminate", "response contains no locally verifiable signed answer set"
@@ -48,6 +50,10 @@ func (provider *nativeDNSProvider) validateDNSSEC(ctx context.Context, response 
 		verified := false
 		var lastErr error
 		for _, signature := range covered {
+			if !dnssecSignatureCurrent(signature, validator.now) {
+				lastErr = fmt.Errorf("answer RRSIG is outside its validity period")
+				continue
+			}
 			keys, state, err := validator.authenticatedKeys(ctx, signature.SignerName, 0)
 			if err != nil {
 				lastErr = err
@@ -124,7 +130,7 @@ func (validator *dnssecValidator) authenticatedKeys(ctx context.Context, zone st
 			if !matchesAnyDS(key, rootTrustAnchors) {
 				continue
 			}
-			if verifiesDNSKEYSet(key, keys, signatures) {
+			if verifiesDNSKEYSet(key, keys, signatures, validator.now) {
 				validator.keys[zone], validator.states[zone] = keys, "secure"
 				return keys, "secure", nil
 			}
@@ -143,7 +149,7 @@ func (validator *dnssecValidator) authenticatedKeys(ctx context.Context, zone st
 	}
 	parent := parentDNSZone(zone)
 	for _, signature := range dsSignatures {
-		if signature.SignerName != "" {
+		if signature.SignerName != "" && dnssecSignatureCurrent(signature, validator.now) {
 			parent = strings.ToLower(mdns.Fqdn(signature.SignerName))
 			break
 		}
@@ -152,11 +158,11 @@ func (validator *dnssecValidator) authenticatedKeys(ctx context.Context, zone st
 	if err != nil || state != "secure" {
 		return nil, state, err
 	}
-	if !verifyRRSetWithKeys(dsRRs(dsRecords), dsSignatures, parentKeys) {
+	if !verifyRRSetWithKeys(dsRRs(dsRecords), dsSignatures, parentKeys, validator.now) {
 		return nil, "bogus", fmt.Errorf("DS RRset for %s did not verify with authenticated parent keys", zone)
 	}
 	for _, key := range keys {
-		if matchesAnyDS(key, dsRecords) && verifiesDNSKEYSet(key, keys, signatures) {
+		if matchesAnyDS(key, dsRecords) && verifiesDNSKEYSet(key, keys, signatures, validator.now) {
 			validator.keys[zone], validator.states[zone] = keys, "secure"
 			return keys, "secure", nil
 		}
@@ -248,17 +254,21 @@ func matchesAnyDS(key *mdns.DNSKEY, records []mdns.DS) bool {
 	return false
 }
 
-func verifiesDNSKEYSet(key *mdns.DNSKEY, records []*mdns.DNSKEY, signatures []*mdns.RRSIG) bool {
-	for _, signature := range signatures {
-		if signature.KeyTag == key.KeyTag() && signature.Algorithm == key.Algorithm && signature.Verify(key, dnskeyRRs(records)) == nil {
-			return true
-		}
-	}
-	return false
+// Verify checks the cryptographic signature only. DNSSEC also requires the
+// validation time to be within the RRSIG inception and expiration interval.
+func dnssecSignatureCurrent(signature *mdns.RRSIG, now time.Time) bool {
+	return signature.ValidityPeriod(now)
 }
 
-func verifyRRSetWithKeys(records []mdns.RR, signatures []*mdns.RRSIG, keys []*mdns.DNSKEY) bool {
+func verifiesDNSKEYSet(key *mdns.DNSKEY, records []*mdns.DNSKEY, signatures []*mdns.RRSIG, now time.Time) bool {
+	return verifyRRSetWithKeys(dnskeyRRs(records), signatures, []*mdns.DNSKEY{key}, now)
+}
+
+func verifyRRSetWithKeys(records []mdns.RR, signatures []*mdns.RRSIG, keys []*mdns.DNSKEY, now time.Time) bool {
 	for _, signature := range signatures {
+		if !dnssecSignatureCurrent(signature, now) {
+			continue
+		}
 		for _, key := range keys {
 			if signature.KeyTag == key.KeyTag() && signature.Algorithm == key.Algorithm && signature.Verify(key, records) == nil {
 				return true
