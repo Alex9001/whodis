@@ -1,0 +1,125 @@
+name: Publish Whodis container
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Published stable GitHub release tag (vX.Y.Z)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: whodis-container-publication
+  cancel-in-progress: false
+
+jobs:
+  container:
+    if: github.ref_name == github.event.repository.default_branch && github.ref_type == 'branch'
+    runs-on: ubuntu-latest
+    env:
+      IMAGE: ghcr.io/alex9001/whodis
+      RELEASE_TAG: ${{ inputs.release_tag }}
+    steps:
+      - name: Verify requested stable release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v([0-9]+\.[0-9]+)\.[0-9]+$ ]]
+          minor="${BASH_REMATCH[1]}"
+          latest="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name')"
+          test "$latest" = "$RELEASE_TAG"
+          printf 'version=%s\nminor=%s\n' "${RELEASE_TAG#v}" "$minor" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.release_tag }}
+          persist-credentials: false
+
+      - name: Record tagged source revision
+        id: source
+        run: printf 'sha=%s\n' "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Publish by digest first so the documented aliases never point to an untested build.
+      - name: Build and stage multi-architecture image
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          outputs: type=image,name=ghcr.io/alex9001/whodis,push-by-digest=true,name-canonical=true,push=true
+          build-args: VERSION=${{ steps.release.outputs.version }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ steps.source.outputs.sha }}
+            org.opencontainers.image.version=${{ steps.release.outputs.version }}
+          provenance: mode=max
+          sbom: true
+
+      - name: Verify staged image and run both platforms
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          VERSION: ${{ steps.release.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          ref="$IMAGE@$DIGEST"
+          docker buildx imagetools inspect --raw "$ref" | jq -e '
+            ([.manifests[] | select(.platform.os == "linux") | .platform.architecture] | sort) == ["amd64","arm64"]
+            and ([.manifests[] | select(.annotations["vnd.docker.reference.type"] == "attestation-manifest")] | length) == 2
+          '
+          for arch in amd64 arm64; do
+            version="$(docker run --rm --pull=always --platform "linux/$arch" "$ref" --version)"
+            test "$version" = "whodis $VERSION"
+            printf 'linux/%s: %s\n' "$arch" "$version"
+          done
+
+      - name: Publish version and promote verified aliases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          VERSION: ${{ steps.release.outputs.version }}
+          MINOR: ${{ steps.release.outputs.minor }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name')" = "$RELEASE_TAG"
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          manifest_digest() {
+            docker buildx imagetools inspect --format '{{json .Manifest}}' "$1" | jq -er '.digest'
+          }
+          if existing="$(manifest_digest "$IMAGE:$VERSION" 2>&1)"; then
+            if [[ "$existing" != "$DIGEST" ]]; then
+              echo "Refusing to replace the existing version tag: $existing" >&2
+              exit 1
+            fi
+          else
+            if ! grep -Eqi 'not found|manifest unknown' <<<"$existing"; then
+              printf '%s\n' "$existing" >&2
+              exit 1
+            fi
+            docker buildx imagetools create --tag "$IMAGE:$VERSION" "$IMAGE@$DIGEST"
+          fi
+          test "$(manifest_digest "$IMAGE:$VERSION")" = "$DIGEST"
+          docker buildx imagetools create --tag "$IMAGE:$MINOR" --tag "$IMAGE:latest" "$IMAGE@$DIGEST"
+          for tag in "$VERSION" "$MINOR" latest; do
+            test "$(manifest_digest "$IMAGE:$tag")" = "$DIGEST"
+            printf '%s:%s -> %s\n' "$IMAGE" "$tag" "$DIGEST"
+          done
