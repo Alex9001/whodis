@@ -7,6 +7,13 @@ if [ "$#" -ne 3 ]; then
     exit 2
 fi
 
+for argument do
+    case "$argument" in
+        *'
+'*|*"$(printf '\r')"*) echo "render: multiline argument" >&2; exit 2 ;;
+    esac
+done
+
 version=${1#v}
 source_sha256=$2
 output_dir=$3
@@ -19,10 +26,10 @@ if ! printf '%s\n' "$source_sha256" | grep -Eq '^[0-9A-Fa-f]{64}$'; then
     echo "render-aur: source checksum must be a SHA-256 digest" >&2
     exit 2
 fi
-if [ ! -d "$output_dir" ]; then
-    echo "render-aur: output directory does not exist: $output_dir" >&2
-    exit 2
-fi
+mkdir -p -- "$output_dir"
+temporary=
+trap 'rm -f -- "$temporary"' EXIT
+trap 'exit 1' HUP INT TERM
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 repo_root=$(dirname -- "$script_dir")
@@ -33,14 +40,12 @@ render() {
     output=$2
     temporary=$(mktemp "$output_dir/.whodis-render.XXXXXX")
 
-    if ! sed \
+    sed \
         -e "s/@PKGVER@/${version}/g" \
         -e "s/@SHA256@/${source_sha256}/g" \
-        "$input" > "$temporary"; then
-        rm -f -- "$temporary"
-        return 1
-    fi
+        "$input" > "$temporary"
     chmod 0644 "$temporary"
+    [ ! -d "$output" ]
     mv -- "$temporary" "$output"
 }
 
@@ -49,11 +54,9 @@ copy_file() {
     output=$2
     temporary=$(mktemp "$output_dir/.whodis-copy.XXXXXX")
 
-    if ! cp -- "$input" "$temporary"; then
-        rm -f -- "$temporary"
-        return 1
-    fi
+    cp -- "$input" "$temporary"
     chmod 0644 "$temporary"
+    [ ! -d "$output" ]
     mv -- "$temporary" "$output"
 }
 

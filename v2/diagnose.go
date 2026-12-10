@@ -355,7 +355,7 @@ func fetchMTAStsPolicy(ctx context.Context, domain string, networkPolicy Network
 		return "", err
 	}
 	request.Header.Set("User-Agent", productUserAgent())
-	response, err := newDiagnosticHTTPClient(networkPolicy, 6*time.Second, 5, nil).Do(request)
+	response, err := newSTSClient(networkPolicy).Do(request)
 	if err != nil {
 		return "", fmt.Errorf("MTA-STS policy fetch failed: %w", err)
 	}
@@ -368,10 +368,59 @@ func fetchMTAStsPolicy(ctx context.Context, domain string, networkPolicy Network
 		return "", err
 	}
 	policy := strings.TrimSpace(string(payload))
-	if !strings.Contains(strings.ToLower(policy), "version: stsv1") {
-		return "", fmt.Errorf("MTA-STS policy is missing version STSv1")
+	if err := validateSTSPolicy(policy); err != nil {
+		return "", err
 	}
 	return policy, nil
+}
+
+func newSTSClient(networkPolicy NetworkPolicy) *http.Client {
+	client := newDiagnosticHTTPClient(networkPolicy, 6*time.Second, 5, nil)
+	previous := client.CheckRedirect
+	client.CheckRedirect = func(next *http.Request, via []*http.Request) error {
+		if next.URL.Scheme != "https" {
+			return fmt.Errorf("MTA-STS requires HTTPS")
+		}
+		return previous(next, via)
+	}
+	return client
+}
+
+func validateSTSPolicy(policy string) error {
+	fields := map[string]string{}
+	hasMX := false
+	for _, line := range strings.Split(policy, "\n") {
+		key, value, ok := strings.Cut(line, ":")
+		if !ok {
+			return fmt.Errorf("invalid MTA-STS field")
+		}
+		value = strings.TrimSpace(value)
+		switch key {
+		case "mx":
+			hasMX = hasMX || value != ""
+		case "mode", "version", "max_age":
+			if _, exists := fields[key]; exists {
+				return fmt.Errorf("duplicate MTA-STS field %s", key)
+			}
+			fields[key] = value
+		}
+	}
+	if fields["version"] != "STSv1" {
+		return fmt.Errorf("invalid MTA-STS version")
+	}
+	switch fields["mode"] {
+	case "none":
+	case "testing", "enforce":
+		if !hasMX {
+			return fmt.Errorf("missing MTA-STS mx")
+		}
+	default:
+		return fmt.Errorf("invalid MTA-STS mode")
+	}
+	if _, err := strconv.ParseUint(fields["max_age"], 10, 64); err != nil {
+		return fmt.Errorf("invalid MTA-STS max_age")
+	}
+	return nil
 }
 
 func representativeAddresses(records []DNSRecord, domain string, maximum int) []string {

@@ -25,9 +25,10 @@ const (
 )
 
 type dnsScanner struct {
-	resolvers    []string
-	queryFunc    func(context.Context, string, uint16) ([]mdns.RR, error)
-	transferFunc func(context.Context, string, []string) ([]DNSRecord, error)
+	networkPolicy NetworkPolicy
+	resolvers     []string
+	queryFunc     func(context.Context, string, uint16) ([]mdns.RR, error)
+	transferFunc  func(context.Context, string, []string) ([]DNSRecord, error)
 }
 
 type dnsQuery struct {
@@ -61,7 +62,7 @@ func (c *Client) lookupDNS(ctx context.Context, target Target, options LookupOpt
 	if err != nil {
 		return &DNSResult{Method: "scan", Warnings: []string{err.Error()}}
 	}
-	scanner := dnsScanner{resolvers: resolvers}
+	scanner := dnsScanner{resolvers: resolvers, networkPolicy: c.networkPolicy}
 	return scanDNSWithScanner(ctx, target.Canonical, options.DNSMode, scanner)
 }
 
@@ -272,6 +273,9 @@ func dnsExchange(ctx context.Context, message *mdns.Msg, resolver, network strin
 	}
 	client := &mdns.Client{Net: network, Timeout: timeout}
 	response, _, err := client.ExchangeContext(ctx, message, resolver)
+	if err == nil {
+		err = validateDNSReply(message, response)
+	}
 	return response, err
 }
 
@@ -443,12 +447,14 @@ func (s dnsScanner) nameserverAddresses(ctx context.Context, nameserver string) 
 			continue
 		}
 		for _, answer := range answers {
-			switch value := answer.(type) {
-			case *mdns.A:
-				addresses = append(addresses, net.JoinHostPort(value.A.String(), "53"))
-			case *mdns.AAAA:
-				addresses = append(addresses, net.JoinHostPort(value.AAAA.String(), "53"))
+			if !strings.EqualFold(answer.Header().Name, mdns.Fqdn(nameserver)) || answer.Header().Rrtype != typeID {
+				continue
 			}
+			ip := dnsRData(answer)
+			if s.networkPolicy.permitsNameserver(ip) {
+				addresses = append(addresses, net.JoinHostPort(ip, "53"))
+			}
+
 		}
 	}
 	addresses = uniqueStrings(addresses)
@@ -459,42 +465,7 @@ func (s dnsScanner) nameserverAddresses(ctx context.Context, nameserver string) 
 }
 
 func transferFromNameserver(ctx context.Context, zone, address string) ([]DNSRecord, error) {
-	timeout := dnsExchangeTimeout(ctx)
-	if timeout <= 0 {
-		return nil, context.DeadlineExceeded
-	}
-	message := new(mdns.Msg)
-	message.SetAxfr(mdns.Fqdn(zone))
-	transfer := &mdns.Transfer{DialTimeout: timeout, ReadTimeout: timeout, WriteTimeout: timeout}
-	envelopes, err := transfer.In(message, address)
-	if err != nil {
-		return nil, err
-	}
-	records := make([]DNSRecord, 0)
-	for {
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case envelope, ok := <-envelopes:
-			if !ok {
-				if len(records) == 0 {
-					return nil, errors.New("AXFR returned no records")
-				}
-				return uniqueDNSRecords(records), nil
-			}
-			if envelope.Error != nil {
-				return nil, envelope.Error
-			}
-			for _, answer := range envelope.RR {
-				if candidate, ok := dnsCandidateFromRR(answer, zone); ok {
-					records = append(records, candidate.record)
-				}
-				if len(records) > maximumAXFRRecords {
-					return nil, fmt.Errorf("AXFR exceeded the %d-record safety limit", maximumAXFRRecords)
-				}
-			}
-		}
-	}
+	return receiveZone(ctx, zone, resolverSpec{address: address}, TransferOptions{}, true)
 }
 
 func normalizeDNSName(name string) string {

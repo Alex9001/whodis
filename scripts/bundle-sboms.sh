@@ -41,7 +41,13 @@ checksums_file="$checksums_dir/$(basename -- "$checksums_file")"
 bundle="$output_dir/whodis_${version}_sboms.zip"
 
 work_dir=$(mktemp -d)
-trap 'rm -rf -- "$work_dir"' EXIT HUP INT TERM
+archive_dir=
+updated_checksums=
+trap 'rm -rf -- "$work_dir" "$archive_dir"; rm -f -- "$updated_checksums"' EXIT
+trap 'exit 1' HUP INT TERM
+archive_dir=$(mktemp -d "$output_dir/.whodis-bundle.XXXXXX")
+updated_checksums=$(mktemp "$checksums_dir/.whodis-checksums.XXXXXX")
+staged_bundle="$archive_dir/$(basename -- "$bundle")"
 content_dir="$work_dir/content"
 list_dir="$work_dir/lists"
 mkdir -p "$content_dir" "$list_dir"
@@ -55,7 +61,7 @@ for group in "$@"; do
         exit 2
     fi
     case "$label" in
-        ''|*[!0-9A-Za-z._-]*)
+        ''|.|..|*[!0-9A-Za-z._-]*)
             echo "bundle-sboms: invalid group label: $label" >&2
             exit 2
             ;;
@@ -68,7 +74,8 @@ for group in "$@"; do
     group_dir="$content_dir/$label"
     group_list="$list_dir/$label"
     mkdir -p "$group_dir"
-    find "$source_dir" -type f -name '*.sbom.json' -print | sort > "$group_list"
+    find "$source_dir" -type f -name '*.sbom.json' -print > "$work_dir/unsorted"
+    sort "$work_dir/unsorted" > "$group_list"
     [ -s "$group_list" ] || {
         echo "bundle-sboms: no SBOM files found in $source_dir" >&2
         exit 1
@@ -95,25 +102,27 @@ done
     exit 1
 }
 
-rm -f -- "$bundle"
+[ ! -d "$bundle" ] || { echo "bundle destination is a directory" >&2; exit 1; }
 (
     cd "$content_dir"
-    zip -q -r "$bundle" .
+    zip -q -r "$staged_bundle" .
 )
+
+filtered_checksums="$work_dir/checksums.filtered"
+awk '$2 !~ /\.sbom\.json$/ && $2 !~ /_sboms\.zip$/ { print }' \
+    "$checksums_file" > "$filtered_checksums"
+bundle_hash=$(sha256sum < "$staged_bundle")
+bundle_hash=${bundle_hash%% *}
+printf '%s  %s\n' "$bundle_hash" "$(basename -- "$bundle")" >> "$filtered_checksums"
+LC_ALL=C sort -k2,2 "$filtered_checksums" > "$updated_checksums"
+chmod 0644 "$updated_checksums"
+mv -f -- "$staged_bundle" "$bundle"
+mv -f -- "$updated_checksums" "$checksums_file"
 
 for group_list in "$list_dir"/*; do
     while IFS= read -r sbom; do
         rm -f -- "$sbom"
     done < "$group_list"
 done
-
-filtered_checksums="$work_dir/checksums.filtered"
-updated_checksums="$work_dir/checksums.updated"
-awk '$2 !~ /\.sbom\.json$/ && $2 !~ /_sboms\.zip$/ { print }' \
-    "$checksums_file" > "$filtered_checksums"
-bundle_hash=$(sha256sum "$bundle" | awk '{print $1}')
-printf '%s  %s\n' "$bundle_hash" "$(basename -- "$bundle")" >> "$filtered_checksums"
-LC_ALL=C sort -k2,2 "$filtered_checksums" > "$updated_checksums"
-cp "$updated_checksums" "$checksums_file"
 
 echo "Bundled $total_count SBOM files in $bundle"

@@ -68,7 +68,7 @@ type runParams struct {
 }
 
 type cancelParams struct {
-	RequestID string `json:"request_id"`
+	RequestID json.RawMessage `json:"request_id"`
 }
 
 type exportParams struct {

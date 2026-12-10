@@ -18,6 +18,7 @@
 #include <QLabel>
 #include <QMenu>
 #include <QPlainTextEdit>
+#include <QPointer>
 #include <QPushButton>
 #include <QSettings>
 #include <QSplitter>
@@ -511,8 +512,10 @@ ResultWidget::ResultWidget(QWidget *parent)
     QFont detailTitleFont = m_stackDetailTitle->font();
     detailTitleFont.setBold(true);
     m_stackDetailTitle->setFont(detailTitleFont);
+    m_stackDetailTitle->setTextFormat(Qt::PlainText);
     m_stackDetailTitle->setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
     m_stackDetailSummary->setWordWrap(true);
+    m_stackDetailSummary->setTextFormat(Qt::PlainText);
     m_stackDetailSummary->setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
     auto *detailPage = new QWidget(m_stackSplitter);
     auto *detailLayout = new QVBoxLayout(detailPage);
@@ -809,44 +812,43 @@ void ResultWidget::showItemContextMenu(QAbstractItemView *view, const QPoint &po
     else
         view->selectionModel()->setCurrentIndex(clicked, QItemSelectionModel::ClearAndSelect);
 
-    QMenu menu(this);
-    QAction *openLink = nullptr;
-    QAction *copyLink = nullptr;
-    QAction *investigate = nullptr;
-    QUrl link;
-    if (view == m_research) {
-        link = researchUrl(clicked);
-        if (!link.isEmpty()) {
-            openLink = menu.addAction(tr("Open in Browser"));
-            copyLink = menu.addAction(tr("Copy Link"));
-        }
-    } else if (view == m_related) {
-        const QModelIndex hostnameIndex = clicked.siblingAtColumn(0);
-        const QString hostname = hostnameIndex.data(Qt::DisplayRole).toString();
-        if (!hostname.isEmpty())
-            investigate = menu.addAction(tr("Investigate %1").arg(hostname));
-    }
-
+    const QUrl link = view == m_research ? researchUrl(clicked) : QUrl();
+    const QString hostname = view == m_related
+        ? clicked.siblingAtColumn(0).data(Qt::DisplayRole).toString() : QString();
     const QString selected = selectedItemViewText(view);
-    QAction *copy = nullptr;
-    if (!selected.isEmpty()) {
-        if (!menu.actions().isEmpty())
-            menu.addSeparator();
-        const bool multiple = view->selectionModel()->selectedIndexes().size() > 1;
-        copy = menu.addAction(multiple ? tr("Copy Selection") : tr("Copy"));
-    }
-    if (menu.actions().isEmpty())
+    if (link.isEmpty() && hostname.isEmpty() && selected.isEmpty())
         return;
 
-    QAction *chosen = menu.exec(view->viewport()->mapToGlobal(position));
-    if (openLink && chosen == openLink)
-        ExternalLinks::open(link, this);
-    else if (copyLink && chosen == copyLink)
-        QGuiApplication::clipboard()->setText(link.toString());
-    else if (investigate && chosen == investigate)
-        emit investigateRequested(clicked.siblingAtColumn(0).data(Qt::DisplayRole).toString());
-    else if (copy && chosen == copy)
-        QGuiApplication::clipboard()->setText(selected);
+    auto *menu = new QMenu(this);
+    menu->setAttribute(Qt::WA_DeleteOnClose);
+    connect(menu, &QMenu::aboutToHide, menu, &QObject::deleteLater);
+    const QPointer<ResultWidget> guard(this);
+    if (!link.isEmpty()) {
+        menu->addAction(tr("Open in Browser"), menu, [guard, link] {
+            if (guard)
+                ExternalLinks::open(link, guard.data());
+        });
+        menu->addAction(tr("Copy Link"), menu, [guard, link] {
+            if (guard)
+                QGuiApplication::clipboard()->setText(link.toString());
+        });
+    }
+    if (!hostname.isEmpty()) {
+        menu->addAction(tr("Investigate %1").arg(hostname), menu, [guard, hostname] {
+            if (guard)
+                emit guard->investigateRequested(hostname);
+        });
+    }
+    if (!selected.isEmpty()) {
+        if (!menu->actions().isEmpty())
+            menu->addSeparator();
+        const bool multiple = view->selectionModel()->selectedIndexes().size() > 1;
+        menu->addAction(multiple ? tr("Copy Selection") : tr("Copy"), menu, [guard, selected] {
+            if (guard)
+                QGuiApplication::clipboard()->setText(selected);
+        });
+    }
+    menu->popup(view->viewport()->mapToGlobal(position));
 }
 
 void ResultWidget::showLabelContextMenu(QLabel *label, const QPoint &position)
@@ -857,10 +859,15 @@ void ResultWidget::showLabelContextMenu(QLabel *label, const QPoint &position)
     const QString text = selected.isEmpty() ? label->text() : selected;
     if (text.isEmpty())
         return;
-    QMenu menu(this);
-    QAction *copy = menu.addAction(tr("Copy"));
-    if (menu.exec(label->mapToGlobal(position)) == copy)
-        QGuiApplication::clipboard()->setText(text);
+    auto *menu = new QMenu(this);
+    menu->setAttribute(Qt::WA_DeleteOnClose);
+    connect(menu, &QMenu::aboutToHide, menu, &QObject::deleteLater);
+    const QPointer<QLabel> guard(label);
+    menu->addAction(tr("Copy"), menu, [guard, text] {
+        if (guard)
+            QGuiApplication::clipboard()->setText(text);
+    });
+    menu->popup(label->mapToGlobal(position));
 }
 
 QString ResultWidget::currentTarget() const

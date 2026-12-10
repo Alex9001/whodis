@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -276,5 +279,138 @@ func TestServerInputClosureCancelsActiveRuns(t *testing.T) {
 	}
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestRPCEnvelopeAndNotifications(t *testing.T) {
+	for _, tc := range []struct {
+		input, id string
+		code      int
+	}{
+		{`{`, "null", -32700},
+		{`[]`, "null", -32600},
+		{`{"JSONRPC":"2.0","method":"hello"}`, "null", -32600},
+		{`{"jsonrpc":"2.0","method":"hello","id":true}`, "null", -32600},
+		{`{"jsonrpc":"2.0","method":"hello","id":{}}`, "null", -32600},
+		{`{"jsonrpc":"2.0","method":"hello","params":5}`, "null", -32600},
+		{`{"jsonrpc":"2.0","method":"hello","id":"` + strings.Repeat("é", 129) + `"}`, "null", -32600},
+		{`{"jsonrpc":"2.0","method":"hello","id":"` + strings.Repeat("é", 128) + `"}`, `"` + strings.Repeat("é", 128) + `"`, 0},
+		{`{"jsonrpc":"2.0","method":"hello","id":123456789012345678901234567890}`, "123456789012345678901234567890", 0},
+		{`{"jsonrpc":"2.0","method":"hello","id":null}`, "null", 0},
+		{`{"jsonrpc":"2.0","method":"hello"}`, "", 0},
+		{`{"jsonrpc":"2.0","method":"unknown"}`, "", 0},
+		{`{"jsonrpc":"2.0","method":"parse","params":{}}`, "", 0},
+		{`{"jsonrpc":"2.0","method":"run","params":{"targets":["example.test"],"operation":"inspect"}}`, "", 0},
+	} {
+		var out bytes.Buffer
+		s := NewServerWithEngine("test", fakeEngine{}, strings.NewReader(tc.input), &out, nil)
+		if err := s.Serve(); err != nil {
+			t.Fatal(err)
+		}
+		if tc.id == "" {
+			if out.Len() != 0 {
+				t.Errorf("notification emitted %s", &out)
+			}
+			continue
+		}
+		var r response
+		if err := json.Unmarshal(out.Bytes(), &r); err != nil {
+			t.Fatal(err)
+		}
+		var code int
+		if r.Error != nil {
+			code = r.Error.Code
+		}
+		if string(r.ID) != tc.id || code != tc.code {
+			t.Errorf("envelope %s: response %s", tc.input, &out)
+		}
+	}
+}
+
+type engineFunc func(context.Context, whodis.BatchRequest) (whodis.BatchReport, error)
+
+func (f engineFunc) RunBatch(ctx context.Context, b whodis.BatchRequest) (whodis.BatchReport, error) {
+	return f(ctx, b)
+}
+
+func TestEngineRequestIDsAndOTXOrigin(t *testing.T) {
+	t.Setenv("WHODIS_OTX_API_KEY", "test-key")
+	for _, tc := range []struct{ endpoint, key string }{
+		{"", "test-key"},
+		{"https://OTX.AlienVault.Com:443/api", "test-key"},
+		{"https://otx.alienvault.com:8443/api", ""},
+		{"http://otx.alienvault.com", ""},
+		{"https://otx.alienvault.com.example.test", ""},
+		{"https://otx.alienvault.com@example.test", ""},
+	} {
+		var req whodis.Request
+		engine := engineFunc(func(_ context.Context, b whodis.BatchRequest) (whodis.BatchReport, error) {
+			req = b.Requests[0]
+			return whodis.BatchReport{}, nil
+		})
+		server := NewServerWithEngine("test", engine, nil, io.Discard, nil)
+		server.startRun(json.RawMessage(`"`+strings.Repeat("z", 256)+`"`), runParams{Targets: []string{"example.test"}, Operation: whodis.OperationInvestigate, Investigation: whodis.InvestigationOptions{OTXEndpoint: tc.endpoint}})
+		server.group.Wait()
+		if req.ID == "" || len(req.ID) > 32 || req.Investigation.OTXToken != tc.key {
+			t.Errorf("unexpected engine ID or token for %q", tc.endpoint)
+		}
+	}
+}
+
+func TestActiveRunLimit(t *testing.T) {
+	engine := engineFunc(func(ctx context.Context, _ whodis.BatchRequest) (whodis.BatchReport, error) {
+		<-ctx.Done()
+		return whodis.BatchReport{}, ctx.Err()
+	})
+	var out bytes.Buffer
+	server := NewServerWithEngine("test", engine, nil, &out, nil)
+	for i := 0; i <= maximumActiveRuns; i++ {
+		server.startRun(json.RawMessage(strconv.Itoa(i)), runParams{Targets: []string{"example.test"}})
+	}
+	var r response
+	if err := json.Unmarshal(out.Bytes(), &r); err != nil || r.Error == nil || r.Error.Code != -32000 {
+		t.Errorf("excess run response %s, %v", &out, err)
+	}
+	server.cancelAll()
+	server.group.Wait()
+}
+
+type failingOutput struct{}
+
+func (failingOutput) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+
+func TestWriteFailureStopsServeWithOpenInput(t *testing.T) {
+	reader, writer := io.Pipe()
+	defer writer.Close()
+	engine := engineFunc(func(ctx context.Context, b whodis.BatchRequest) (whodis.BatchReport, error) {
+		b.OnProgress(whodis.ProgressEvent{})
+		<-ctx.Done()
+		return whodis.BatchReport{}, ctx.Err()
+	})
+	server := NewServerWithEngine("test", engine, reader, failingOutput{}, nil)
+	done := make(chan error, 1)
+	go func() { done <- server.Serve() }()
+	if _, err := io.WriteString(writer, `{"jsonrpc":"2.0","id":1,"method":"run","params":{"targets":["example.test"],"operation":"inspect"}}`+"\n"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if !errors.Is(err, io.ErrClosedPipe) {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Serve did not return after failed progress write")
+	}
+}
+
+func TestCanceledRetryPreservesUnexecutedSlot(t *testing.T) {
+	old := whodis.Report{RequestID: "old", DNS: &whodis.DNSOperationResult{}}
+	base := &storedResult{reportBatch: &whodis.BatchReport{Reports: []whodis.Report{old, old}}}
+	canceled := whodis.Report{Errors: []whodis.OperationError{{Kind: whodis.ErrorUnavailable, Message: context.Canceled.Error()}}}
+	partial := canceled
+	partial.DNS = &whodis.DNSOperationResult{Mode: "query"}
+	merged, _ := mergeRetryResult(whodis.BatchReport{Reports: []whodis.Report{canceled, partial}}, runParams{ReplaceIndices: []int{0, 1}}, base)
+	if merged.Reports[0].RequestID != "old" || merged.Reports[1].DNS.Mode != "query" {
+		t.Fatalf("merged reports %#v", merged.Reports)
 	}
 }

@@ -52,7 +52,7 @@ func NewEngine(options EngineOptions) *Engine {
 	}
 	dns := options.DNS
 	if dns == nil {
-		dns = newNativeDNSProvider()
+		dns = newNativeDNSProvider(options.NetworkPolicy)
 	}
 	limits := options.Limits
 	if limits.RegistrationConcurrency <= 0 {
@@ -123,6 +123,9 @@ func (engine *Engine) Run(ctx context.Context, request Request) (Report, error) 
 		}
 	}
 	emit("started")
+	if (operation == OperationDNSQuery || operation == OperationDNSCompare) && len(request.DNS.Types) == 0 && isReverseSubject(subject) {
+		request.DNS.Types = []string{"PTR"}
+	}
 	switch operation {
 	case OperationRegistration:
 		result, lookupErr := engine.lookupRegistration(runContext, subject, request.Registration)
@@ -131,11 +134,7 @@ func (engine *Engine) Run(ctx context.Context, request Request) (Report, error) 
 		}
 		report.Registration = &result
 	case OperationDNSQuery:
-		dnsOptions := request.DNS
-		if len(dnsOptions.Types) == 0 && isReverseSubject(subject) {
-			dnsOptions.Types = []string{"PTR"}
-		}
-		report.DNS, err = engine.dns.Query(runContext, subject.Canonical, dnsOptions)
+		report.DNS, err = engine.dns.Query(runContext, subject.Canonical, request.DNS)
 	case OperationDNSInventory:
 		report.DNS, err = engine.dns.Inventory(runContext, subject.Canonical, request.DNS)
 	case OperationInspect:
@@ -478,6 +477,6 @@ func providerForOperation(operation Operation) string {
 }
 
 func isReverseSubject(subject Subject) bool {
-	canonical := strings.ToLower(subject.Canonical)
+	canonical := normalizeDNSName(subject.Canonical) + "."
 	return strings.HasSuffix(canonical, ".in-addr.arpa.") || strings.HasSuffix(canonical, ".ip6.arpa.")
 }

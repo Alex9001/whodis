@@ -14,6 +14,7 @@
 #include <QLabel>
 #include <QMessageBox>
 #include <QPlainTextEdit>
+#include <QPointer>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QSaveFile>
@@ -25,8 +26,11 @@
 #include <QToolBar>
 #include <QVBoxLayout>
 
+#include <utility>
+
 namespace {
 constexpr int maximumDesktopBatchTargets = 1000;
+constexpr int queuedRole = Qt::UserRole;
 
 QString eventDate(const QJsonObject &result, const QStringList &actions)
 {
@@ -52,7 +56,7 @@ QString dnsRecordTypes(const QJsonArray &records)
 }
 }
 
-BatchWindow::BatchWindow(EngineClient *engine, const QJsonObject &options, QWidget *parent)
+BatchWindow::BatchWindow(EngineClient *engine, std::function<QJsonObject()> currentOptions, QWidget *parent)
     : QMainWindow(parent)
     , m_engine(engine)
     , m_targets(new QPlainTextEdit(this))
@@ -65,11 +69,12 @@ BatchWindow::BatchWindow(EngineClient *engine, const QJsonObject &options, QWidg
     , m_progress(new QProgressBar(this))
     , m_table(new QTableWidget(this))
     , m_result(new ResultWidget(this))
-    , m_options(options)
+    , m_currentOptions(std::move(currentOptions))
 {
     setWindowTitle(tr("Whodis Batch Lookup"));
     setWindowIcon(QIcon(QStringLiteral(":/icons/whodis.png")));
     resize(1050, 720);
+    m_targets->setObjectName(QStringLiteral("batchTargets"));
     m_targets->setPlaceholderText(tr("One domain, IP, ASN, or URL per line\nBlank lines and lines beginning with # are ignored."));
     m_targets->setMaximumHeight(140);
     m_mode->addItem(tr("Registration"), QStringLiteral("registration"));
@@ -130,12 +135,16 @@ BatchWindow::BatchWindow(EngineClient *engine, const QJsonObject &options, QWidg
     connect(m_export, &QPushButton::clicked, this, &BatchWindow::exportResults);
     connect(m_table, &QTableWidget::itemSelectionChanged, this, &BatchWindow::showSelectedResult);
     connect(m_engine, &EngineClient::engineReady, this, [this](const QString &version, int, const QJsonArray &) {
-        statusBar()->showMessage(tr("Engine %1 ready").arg(version), 3000);
+        if (statusBar()->currentMessage().isEmpty())
+            statusBar()->showMessage(tr("Engine %1 ready").arg(version), 3000);
         m_start->setEnabled(true);
     });
     connect(m_engine, &EngineClient::engineUnavailable, this, [this](const QString &message) {
         statusBar()->showMessage(message);
         m_start->setEnabled(false);
+        m_token.clear();
+        m_retry->setEnabled(false);
+        m_export->setEnabled(false);
     });
     connect(m_engine, &EngineClient::responseReceived, this, &BatchWindow::handleResponse);
     connect(m_engine, &EngineClient::requestFailed, this, &BatchWindow::handleFailure);
@@ -147,7 +156,7 @@ BatchWindow::BatchWindow(EngineClient *engine, const QJsonObject &options, QWidg
 
 void BatchWindow::closeEvent(QCloseEvent *event)
 {
-    if (!m_activeRequest.isEmpty())
+    if (m_engine && !m_activeRequest.isEmpty())
         m_engine->cancel(m_activeRequest);
     QSettings settings;
     settings.setValue(QStringLiteral("batch/geometry"), saveGeometry());
@@ -156,8 +165,9 @@ void BatchWindow::closeEvent(QCloseEvent *event)
 
 void BatchWindow::importTargets()
 {
+    const QPointer<BatchWindow> guard(this);
     const QString path = QFileDialog::getOpenFileName(this, tr("Import targets"), {}, tr("Text files (*.txt);;All files (*)"));
-    if (path.isEmpty())
+    if (!guard || path.isEmpty())
         return;
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
@@ -181,12 +191,26 @@ QStringList BatchWindow::targetsFromEditor() const
 
 void BatchWindow::startLookup()
 {
+    if (!m_engine || !m_engine->isReady() || !m_activeRequest.isEmpty())
+        return;
     const QStringList targets = targetsFromEditor();
     if (targets.isEmpty()) {
         statusBar()->showMessage(tr("Add at least one target."), 5000);
         return;
     }
     beginLookup(targets);
+}
+
+QJsonObject BatchWindow::lookupOptions() const
+{
+    QJsonObject params = m_currentOptions ? m_currentOptions() : QJsonObject();
+    if (m_resultMode != QStringLiteral("investigate"))
+        params.remove(QStringLiteral("investigation"));
+    else if (params.value(QStringLiteral("timeout_ms")).toInt() == 15000)
+        params.insert(QStringLiteral("timeout_ms"), 30000);
+    params.insert(QStringLiteral("operation"), m_resultMode);
+    params.insert(QStringLiteral("workers"), m_workers->value());
+    return params;
 }
 
 void BatchWindow::beginLookup(const QStringList &targets)
@@ -204,7 +228,9 @@ void BatchWindow::beginLookup(const QStringList &targets)
         auto *targetItem = new QTableWidgetItem(targets.at(row));
         targetItem->setData(Qt::UserRole, row);
         m_table->setItem(row, 0, targetItem);
-        m_table->setItem(row, 1, new QTableWidgetItem(tr("Queued")));
+        auto *stateItem = new QTableWidgetItem(tr("Queued"));
+        stateItem->setData(queuedRole, true);
+        m_table->setItem(row, 1, stateItem);
         for (int column = 2; column < m_table->columnCount(); ++column)
             m_table->setItem(row, column, new QTableWidgetItem);
     }
@@ -216,14 +242,8 @@ void BatchWindow::beginLookup(const QStringList &targets)
     QJsonArray targetArray;
     for (const QString &target : targets)
         targetArray.append(target);
-    QJsonObject params = m_options;
-    if (m_resultMode != QStringLiteral("investigate"))
-        params.remove(QStringLiteral("investigation"));
-    else if (params.value(QStringLiteral("timeout_ms")).toInt() == 15000)
-        params.insert(QStringLiteral("timeout_ms"), 30000);
+    QJsonObject params = lookupOptions();
     params.insert(QStringLiteral("targets"), targetArray);
-    params.insert(QStringLiteral("operation"), m_resultMode);
-    params.insert(QStringLiteral("workers"), m_workers->value());
     m_activeRequest = m_engine->request(QStringLiteral("run"), params);
     setBusy(true);
     statusBar()->showMessage(tr("Running %1 for %2 targets…").arg(m_mode->currentText()).arg(targets.size()));
@@ -231,7 +251,7 @@ void BatchWindow::beginLookup(const QStringList &targets)
 
 void BatchWindow::cancelLookup()
 {
-    if (!m_activeRequest.isEmpty()) {
+    if (m_engine && !m_activeRequest.isEmpty()) {
         m_cancelRequested = true;
         m_engine->cancel(m_activeRequest);
         statusBar()->showMessage(tr("Canceling batch…"));
@@ -240,6 +260,8 @@ void BatchWindow::cancelLookup()
 
 void BatchWindow::retryFailed()
 {
+    if (!m_engine || !m_engine->isReady() || m_token.isEmpty() || !m_activeRequest.isEmpty())
+        return;
     QStringList failed;
     QVector<int> indexes;
     for (int index = 0; index < m_items.size(); ++index) {
@@ -255,8 +277,6 @@ void BatchWindow::retryFailed()
 
 void BatchWindow::beginRetry(const QStringList &targets, const QVector<int> &indexes)
 {
-    if (m_token.isEmpty() || targets.isEmpty() || targets.size() != indexes.size())
-        return;
     m_cancelRequested = false;
     m_table->setSortingEnabled(false);
     for (int index : indexes) {
@@ -264,6 +284,7 @@ void BatchWindow::beginRetry(const QStringList &targets, const QVector<int> &ind
         if (row < 0)
             continue;
         m_table->item(row, 1)->setText(tr("Queued for retry"));
+        m_table->item(row, 1)->setData(queuedRole, true);
         m_table->item(row, 7)->setText({});
     }
     m_progress->setRange(0, targets.size());
@@ -274,14 +295,8 @@ void BatchWindow::beginRetry(const QStringList &targets, const QVector<int> &ind
         targetArray.append(target);
     for (int index : indexes)
         replaceIndexes.append(index);
-    QJsonObject params = m_options;
-    if (m_resultMode != QStringLiteral("investigate"))
-        params.remove(QStringLiteral("investigation"));
-    else if (params.value(QStringLiteral("timeout_ms")).toInt() == 15000)
-        params.insert(QStringLiteral("timeout_ms"), 30000);
+    QJsonObject params = lookupOptions();
     params.insert(QStringLiteral("targets"), targetArray);
-    params.insert(QStringLiteral("operation"), m_resultMode);
-    params.insert(QStringLiteral("workers"), m_workers->value());
     params.insert(QStringLiteral("base_token"), m_token);
     params.insert(QStringLiteral("replace_indices"), replaceIndexes);
     m_activeRequest = m_engine->request(QStringLiteral("run"), params);
@@ -291,12 +306,14 @@ void BatchWindow::beginRetry(const QStringList &targets, const QVector<int> &ind
 
 void BatchWindow::exportResults()
 {
-    if (m_token.isEmpty())
+    if (!m_engine || !m_engine->isReady() || m_token.isEmpty() || !m_activeRequest.isEmpty())
         return;
+    const QString token = m_token;
     const QString filters = tr("CSV table (*.csv);;Tab-separated text (*.tsv);;NDJSON (*.ndjson);;JSON (*.json)");
     QString selectedFilter;
+    const QPointer<BatchWindow> guard(this);
     const QString path = QFileDialog::getSaveFileName(this, tr("Export batch results"), QStringLiteral("whodis-results.csv"), filters, &selectedFilter);
-    if (path.isEmpty())
+    if (!guard || path.isEmpty() || !m_engine || m_token.isEmpty())
         return;
     QString format = QStringLiteral("csv");
     if (selectedFilter.contains(QStringLiteral("tsv"), Qt::CaseInsensitive) || path.endsWith(QStringLiteral(".tsv"), Qt::CaseInsensitive))
@@ -305,8 +322,8 @@ void BatchWindow::exportResults()
         format = QStringLiteral("ndjson");
     else if (selectedFilter.contains(QStringLiteral("JSON"), Qt::CaseInsensitive) || path.endsWith(QStringLiteral(".json"), Qt::CaseInsensitive))
         format = QStringLiteral("json");
-    m_exportPath = path;
-    m_exportRequest = m_engine->request(QStringLiteral("export"), {{QStringLiteral("token"), m_token}, {QStringLiteral("format"), format}});
+    const QString id = m_engine->request(QStringLiteral("export"), {{QStringLiteral("token"), token}, {QStringLiteral("format"), format}});
+    m_pendingExports.insert(id, path);
 }
 
 void BatchWindow::handleResponse(const QString &id, const QString &method, const QJsonValue &result)
@@ -320,7 +337,7 @@ void BatchWindow::handleResponse(const QString &id, const QString &method, const
             m_items[index] = items.at(index).toObject();
             updateRow(index, m_items[index]);
         }
-        if (m_table->currentRow() < 0) {
+        if (!m_table->currentItem()) {
             for (int index = 0; index < m_items.size(); ++index) {
                 if (!m_items[index].value(QStringLiteral("report")).toObject().isEmpty()) {
                     m_table->selectRow(rowForIndex(index));
@@ -331,26 +348,31 @@ void BatchWindow::handleResponse(const QString &id, const QString &method, const
         finishLookup(response.value(QStringLiteral("canceled")).toBool() || m_cancelRequested);
         return;
     }
-    if (method == QStringLiteral("export") && id == m_exportRequest) {
-        QSaveFile file(m_exportPath);
-        if (!file.open(QIODevice::WriteOnly) || file.write(result.toObject().value(QStringLiteral("content")).toString().toUtf8()) < 0 || !file.commit())
-            QMessageBox::warning(this, tr("Could not export"), file.errorString());
+    const QString path = method == QStringLiteral("export") ? m_pendingExports.take(id) : QString();
+    if (!path.isEmpty()) {
+        QSaveFile file(path);
+        const QByteArray content = result.toObject().value(QStringLiteral("content")).toString().toUtf8();
+        if (!file.open(QIODevice::WriteOnly) || file.write(content) != content.size() || !file.commit())
+            showExportError(file.errorString());
         else
-            statusBar()->showMessage(tr("Exported %1").arg(QFileInfo(m_exportPath).fileName()), 5000);
-        m_exportRequest.clear();
-        m_exportPath.clear();
+            statusBar()->showMessage(tr("Exported %1").arg(QFileInfo(path).fileName()), 5000);
     }
 }
 
-void BatchWindow::handleFailure(const QString &id, const QString &, const QString &message)
+void BatchWindow::handleFailure(const QString &id, const QString &method, const QString &message)
 {
-    if (id == m_activeRequest) {
-        statusBar()->showMessage(message);
-        finishLookup(m_cancelRequested);
-    } else if (id == m_exportRequest) {
-        QMessageBox::warning(this, tr("Could not export"), message);
-        m_exportRequest.clear();
-    }
+    if (method == QStringLiteral("run") && id == m_activeRequest)
+        finishLookup(m_cancelRequested, message);
+    else if (method == QStringLiteral("export") && m_pendingExports.remove(id))
+        showExportError(message);
+}
+
+void BatchWindow::showExportError(const QString &message)
+{
+    auto *dialog = new QMessageBox(QMessageBox::Warning, tr("Could not export"), message, QMessageBox::Ok, this);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setTextFormat(Qt::PlainText);
+    dialog->open();
 }
 
 void BatchWindow::handleProgress(const QJsonObject &progress)
@@ -377,6 +399,7 @@ void BatchWindow::updateRow(int index, const QJsonObject &item)
     const bool failed = !errors.isEmpty();
     m_table->item(row, 0)->setText(item.value(QStringLiteral("input")).toString());
     m_table->item(row, 1)->setText(failed ? tr("Failed") : tr("Complete"));
+    m_table->item(row, 1)->setData(queuedRole, false);
     m_table->item(row, 2)->setText(eventDate(registration, {QStringLiteral("expiration"), QStringLiteral("expiry"), QStringLiteral("expires")}));
     m_table->item(row, 3)->setText(object.value(QStringLiteral("registrar")).toString());
     if (!dns.isEmpty()) {
@@ -405,8 +428,16 @@ int BatchWindow::rowForIndex(int index) const
     return -1;
 }
 
-void BatchWindow::finishLookup(bool canceled)
+void BatchWindow::finishLookup(bool canceled, const QString &error)
 {
+    for (int row = 0; row < m_table->rowCount(); ++row) {
+        auto *state = m_table->item(row, 1);
+        if (!state->data(queuedRole).toBool())
+            continue;
+        state->setText(canceled ? tr("Canceled") : tr("Failed"));
+        state->setData(queuedRole, false);
+        m_table->item(row, 7)->setText(error);
+    }
     m_activeRequest.clear();
     setBusy(false);
     int failures = 0;
@@ -414,11 +445,15 @@ void BatchWindow::finishLookup(bool canceled)
         if (!item.value(QStringLiteral("report")).toObject().value(QStringLiteral("errors")).toArray().isEmpty())
             ++failures;
     }
-    m_retry->setEnabled(failures > 0);
+    m_retry->setEnabled(!m_token.isEmpty() && failures > 0);
     m_export->setEnabled(!m_token.isEmpty());
     m_table->setSortingEnabled(true);
     AdaptiveItemView::refresh(m_table);
-    statusBar()->showMessage(canceled ? tr("Batch canceled.") : tr("Batch complete: %1 failures.").arg(failures), 7000);
+    showSelectedResult();
+    if (!error.isEmpty())
+        statusBar()->showMessage(error);
+    else
+        statusBar()->showMessage(canceled ? tr("Batch canceled.") : tr("Batch complete: %1 failures.").arg(failures), 7000);
 }
 
 void BatchWindow::setBusy(bool busy)
@@ -438,11 +473,14 @@ void BatchWindow::setBusy(bool busy)
 void BatchWindow::showSelectedResult()
 {
     const int row = m_table->currentRow();
-    const QTableWidgetItem *target = row >= 0 ? m_table->item(row, 0) : nullptr;
+    const QTableWidgetItem *target = row >= 0 && m_table->selectionModel()->isRowSelected(row, QModelIndex())
+        ? m_table->item(row, 0) : nullptr;
     const int index = target ? target->data(Qt::UserRole).toInt() : -1;
     if (index >= 0 && index < m_items.size() && !m_items[index].value(QStringLiteral("report")).toObject().isEmpty()) {
         m_result->setReportItem(m_items[index]);
         if (m_resultMode == QStringLiteral("dns.inventory"))
             m_result->showDNSTab();
+    } else {
+        m_result->clearResult();
     }
 }

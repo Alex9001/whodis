@@ -211,3 +211,22 @@ func TestRenderInvestigationAcrossHumanAndTabularFormats(t *testing.T) {
 		t.Fatalf("investigation CSV row = %#v", rows[1])
 	}
 }
+
+func TestMarkdownPreservesIXFRDeltaOrder(t *testing.T) {
+	current := DNSRecord{Name: "zone.test", Type: "SOA", Value: "current"}
+	prior := DNSRecord{Name: "zone.test", Type: "SOA", Value: "prior"}
+	report := Report{Operation: OperationDNSTransfer, DNS: &DNSOperationResult{Transfer: &DNSResult{
+		Method: "ixfr", Records: []DNSRecord{current, prior, {Name: "old.zone.test", Type: "A", Value: "192.0.2.1"}, current},
+	}}}
+	var buf bytes.Buffer
+	if err := RenderReport(&buf, report, FormatMarkdown, RenderOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	want := "| transfer | zone.test | SOA | 0 | current |\n" +
+		"| transfer | zone.test | SOA | 0 | prior |\n" +
+		"| transfer | old.zone.test | A | 0 | 192.0.2.1 |\n" +
+		"| transfer | zone.test | SOA | 0 | current |"
+	if !strings.Contains(buf.String(), want) {
+		t.Fatalf("IXFR rows missing or reordered:\n%s", buf.String())
+	}
+}

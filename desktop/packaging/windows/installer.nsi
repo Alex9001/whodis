@@ -4,6 +4,9 @@ RequestExecutionLevel user
 !ifndef APP_SOURCE
   !error "APP_SOURCE is required"
 !endif
+!ifndef UNINSTALL_MANIFEST
+  !error "UNINSTALL_MANIFEST is required"
+!endif
 !ifndef VERSION
   !define VERSION "dev"
 !endif
@@ -27,6 +30,7 @@ UninstPage uninstConfirm
 UninstPage instfiles
 
 Section "Whodis" SEC_MAIN
+  SetShellVarContext current
   SetOutPath "$INSTDIR"
   File /r "${APP_SOURCE}\*"
   WriteRegStr HKCU "Software\Whodis" "InstallDir" "$INSTDIR"
@@ -38,13 +42,17 @@ Section "Whodis" SEC_MAIN
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Whodis" "DisplayVersion" "${VERSION}"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Whodis" "Publisher" "Aleksandr Oreshkin"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Whodis" "UninstallString" '"$INSTDIR\Uninstall.exe"'
+  WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Whodis" "NoModify" 1
+  WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Whodis" "NoRepair" 1
 SectionEnd
 
 Section "Uninstall"
+  SetShellVarContext current
   Delete "$DESKTOP\Whodis.lnk"
   Delete "$SMPROGRAMS\Whodis\Whodis.lnk"
   RMDir "$SMPROGRAMS\Whodis"
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Whodis"
-  DeleteRegKey HKCU "Software\Whodis"
-  RMDir /r "$INSTDIR"
+  DeleteRegValue HKCU "Software\Whodis" "InstallDir"
+  DeleteRegKey /ifempty HKCU "Software\Whodis"
+  !include "${UNINSTALL_MANIFEST}"
 SectionEnd

@@ -125,6 +125,11 @@ func dialAutomaticContext(ctx context.Context, network, address string, timeout 
 	return nil, lookupError(ErrorUnavailable, "automatic referral host is unavailable", lastErr)
 }
 
+func (policy NetworkPolicy) permitsNameserver(value string) bool {
+	address, err := netip.ParseAddr(value)
+	return err == nil && (policy.AllowPrivate || publicNetworkAddress(address))
+}
+
 func publicNetworkAddress(address netip.Addr) bool {
 	address = address.Unmap()
 	if !address.IsValid() || !address.IsGlobalUnicast() || address.IsPrivate() {

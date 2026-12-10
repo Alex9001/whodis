@@ -36,7 +36,7 @@ if ([string]::IsNullOrWhiteSpace($BaseUrl)) {
 if ([string]::IsNullOrWhiteSpace($Repository)) {
     $Repository = if ([string]::IsNullOrWhiteSpace($env:WHODIS_REPOSITORY)) { 'Alex9001/whodis' } else { $env:WHODIS_REPOSITORY }
 }
-$BinDir = [IO.Path]::GetFullPath($BinDir)
+$BinDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($BinDir)
 
 $processorArchitecture = if (-not [string]::IsNullOrWhiteSpace($env:PROCESSOR_ARCHITEW6432)) {
     $env:PROCESSOR_ARCHITEW6432
@@ -125,12 +125,12 @@ try {
     Copy-ReleaseFile -Source "$BaseUrl/$asset" -Destination $archivePath
 
     $assetPattern = [Regex]::Escape($asset)
-    $checksumMatch = Select-String -LiteralPath $checksumsPath -Pattern "^([0-9A-Fa-f]{64})\s+\*?$assetPattern\s*$" | Select-Object -First 1
-    if ($null -eq $checksumMatch) {
-        throw "No valid checksum found for $asset."
+    $checksumRows = @(Select-String -LiteralPath $checksumsPath -Pattern "^(\S+)\s+\*?$assetPattern\s*$")
+    if ($checksumRows.Count -ne 1 -or $checksumRows[0].Matches[0].Groups[1].Value -notmatch '^[0-9a-fA-F]{64}$') {
+        throw "Expected exactly one valid checksum for $asset."
     }
 
-    $expectedChecksum = $checksumMatch.Matches[0].Groups[1].Value
+    $expectedChecksum = $checksumRows[0].Matches[0].Groups[1].Value
     $actualChecksum = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash
     if ($actualChecksum -ine $expectedChecksum) {
         throw "Checksum verification failed for $asset."
@@ -143,7 +143,11 @@ try {
     }
 
     New-Item -ItemType Directory -Path $BinDir -Force | Out-Null
-    Copy-Item -LiteralPath $executable -Destination (Join-Path $BinDir 'whodis.exe') -Force
+    $destination = Join-Path $BinDir 'whodis.exe'
+    if (Test-Path -LiteralPath $destination -PathType Container) {
+        throw "Executable destination is a directory: $destination"
+    }
+    Copy-Item -LiteralPath $executable -Destination $destination -Force
 
     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
     if (-not (Test-PathEntry -PathValue $userPath -Entry $BinDir)) {

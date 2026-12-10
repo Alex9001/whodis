@@ -6,6 +6,13 @@ if [ "$#" -ne 3 ]; then
   exit 2
 fi
 
+for argument do
+    case "$argument" in
+        *'
+'*|*"$(printf '\r')"*) echo "render: multiline argument" >&2; exit 2 ;;
+    esac
+done
+
 version=${1#v}
 checksums=$2
 output=$3
@@ -20,7 +27,7 @@ if [ ! -f "$checksums" ]; then
 fi
 
 asset_hash() {
-  value=$(awk -v asset="$1" '$2 == asset { print $1; exit }' "$checksums")
+  value=$(awk -v asset="$1" '$2 == asset || $2 == "*" asset { count++; digest = tolower($1) } END { if (count == 1) print digest }' "$checksums")
   if [ -z "$value" ]; then
     echo "checksum missing for $1" >&2
     exit 1
@@ -41,7 +48,12 @@ windows_arm64=$(asset_hash whodis_windows_arm64.zip)
 
 mkdir -p "$output/homebrew" "$output/scoop" "$output/nix"
 
+template_dir=$(CDPATH= cd -- "$(dirname -- "$0")/../packaging" && pwd)
+temporary=
+trap 'rm -f -- "$temporary"' EXIT
+trap 'exit 1' HUP INT TERM
 render() {
+  temporary=$(mktemp "$2.XXXXXX")
   sed \
     -e "s/@VERSION@/$version/g" \
     -e "s/@DARWIN_AMD64_SHA256@/$darwin_amd64/g" \
@@ -50,9 +62,12 @@ render() {
     -e "s/@LINUX_ARM64_SHA256@/$linux_arm64/g" \
     -e "s/@WINDOWS_AMD64_SHA256@/$windows_amd64/g" \
     -e "s/@WINDOWS_ARM64_SHA256@/$windows_arm64/g" \
-    "$1" > "$2"
+    "$template_dir/$1" > "$temporary"
+  chmod 0644 "$temporary"
+  [ ! -d "$2" ]
+  mv -- "$temporary" "$2"
 }
 
-render packaging/homebrew/whodis.rb.in "$output/homebrew/whodis.rb"
-render packaging/scoop/whodis.json.in "$output/scoop/whodis.json"
-render packaging/nix/whodis.nix.in "$output/nix/whodis.nix"
+render homebrew/whodis.rb.in "$output/homebrew/whodis.rb"
+render scoop/whodis.json.in "$output/scoop/whodis.json"
+render nix/whodis.nix.in "$output/nix/whodis.nix"

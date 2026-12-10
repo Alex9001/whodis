@@ -169,7 +169,21 @@ func (c *bootstrapCache) read(kind bootstrapKind) (bootstrapCacheEntry, bool) {
 	if path == "" {
 		return bootstrapCacheEntry{}, false
 	}
-	payload, err := os.ReadFile(path) // #nosec G304 -- path is a fixed bootstrap filename below the configured cache directory.
+	const limit = 6 << 20 // 5 MiB registry plus JSON envelope.
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > limit {
+		return bootstrapCacheEntry{}, false
+	}
+	file, err := os.OpenFile(path, os.O_RDONLY|bootstrapReadFlags, 0) // #nosec G304 -- path is a fixed bootstrap filename below the configured cache directory, verified regular and non-symlinked.
+	if err != nil {
+		return bootstrapCacheEntry{}, false
+	}
+	defer file.Close()
+	opened, err := file.Stat()
+	if err != nil || !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
+		return bootstrapCacheEntry{}, false
+	}
+	payload, err := readLimitedBody(file, limit)
 	if err != nil {
 		return bootstrapCacheEntry{}, false
 	}

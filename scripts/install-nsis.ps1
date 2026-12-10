@@ -1,46 +1,50 @@
 [CmdletBinding()]
 param(
+    [ValidatePattern('^\d+(\.\d+)+$')]
     [string]$Version = "3.12",
-    [string]$Sha256 = "3bc2b06253a7e4957111be152ac6a536e0c7478a706e19da814038db5d706495"
+    [ValidatePattern('^[0-9a-fA-F]{64}$')]
+    [string]$Sha256 = "56581f90db321581c5381193d796fffcf2d24b2f8fed2160a6c6a3baa67f2c4f"
 )
 
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
 
-if ([string]::IsNullOrWhiteSpace($env:RUNNER_TEMP)) {
-    throw "RUNNER_TEMP is required to install NSIS."
-}
-
-$installDir = Join-Path $env:RUNNER_TEMP "nsis-$Version"
+$tempRoot = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } elseif ($env:TEMP) { $env:TEMP } else { [IO.Path]::GetTempPath() }
+$installDir = Join-Path $tempRoot "nsis-$Version-$($Sha256.ToLowerInvariant())"
 $makensis = Join-Path $installDir "makensis.exe"
-if (Test-Path -LiteralPath $makensis) {
+$marker = Join-Path $installDir "compiler.sha256"
+if ((Test-Path -LiteralPath $marker -PathType Leaf) -and
+    (Test-Path -LiteralPath $makensis -PathType Leaf) -and
+    ([string](Get-Content -LiteralPath $marker -Raw)).Trim() -eq (Get-FileHash -LiteralPath $makensis).Hash) {
     Write-Output $makensis
-    exit 0
+    return
 }
 
-$installer = Join-Path $env:RUNNER_TEMP "nsis-$Version-setup.exe"
-$url = "https://downloads.sourceforge.net/project/nsis/NSIS%203/$Version/nsis-$Version-setup.exe"
-
-& curl.exe --fail --location --silent --show-error --retry 3 `
-    --output $installer $url
-if ($LASTEXITCODE -ne 0) {
-    throw "Failed to download NSIS $Version from its official SourceForge release."
+$stagingDir = Join-Path $tempRoot "nsis-$([guid]::NewGuid())"
+$archive = "$stagingDir.zip"
+$url = "https://downloads.sourceforge.net/project/nsis/NSIS%203/$Version/nsis-$Version.zip"
+try {
+    & curl.exe --fail --location --silent --show-error --retry 3 --output $archive $url
+    if ($LASTEXITCODE -ne 0) { throw "Failed to download NSIS $Version." }
+    if ((Get-FileHash -LiteralPath $archive).Hash -ne $Sha256) {
+        throw "NSIS archive checksum verification failed."
+    }
+    Expand-Archive -LiteralPath $archive -DestinationPath $stagingDir
+    $compilerDir = Join-Path $stagingDir "nsis-$Version"
+    if (!(Test-Path -LiteralPath (Join-Path $compilerDir "makensis.exe") -PathType Leaf)) {
+        $compilerDir = $stagingDir
+    }
+    $stagedCompiler = Join-Path $compilerDir "makensis.exe"
+    if (!(Test-Path -LiteralPath $stagedCompiler -PathType Leaf)) {
+        throw "NSIS $Version archive does not contain makensis.exe."
+    }
+    Set-Content -LiteralPath (Join-Path $compilerDir "compiler.sha256") -Value (Get-FileHash -LiteralPath $stagedCompiler).Hash
+    if (Test-Path -LiteralPath $installDir) {
+        Remove-Item -LiteralPath $installDir -Recurse -Force
+    }
+    [IO.Directory]::Move($compilerDir, $installDir)
+    Write-Output $makensis
+} finally {
+    Remove-Item -LiteralPath $archive -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
 }
-
-$actualSha256 = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
-if ($actualSha256 -ne $Sha256.ToLowerInvariant()) {
-    throw "NSIS installer checksum verification failed."
-}
-
-$process = Start-Process -FilePath $installer -ArgumentList @(
-    "/S",
-    "/D=$installDir"
-) -Wait -PassThru
-if ($process.ExitCode -ne 0) {
-    throw "NSIS installer exited with code $($process.ExitCode)."
-}
-if (-not (Test-Path -LiteralPath $makensis)) {
-    throw "NSIS compiler was not installed at $makensis"
-}
-
-Write-Output $makensis

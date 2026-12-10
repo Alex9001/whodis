@@ -12,6 +12,7 @@ import (
 
 func newDiagnosticHTTPClient(policy NetworkPolicy, timeout time.Duration, redirectLimit int, onRedirect func(string)) *http.Client {
 	transport := &http.Transport{
+		DisableKeepAlives:      true,
 		TLSHandshakeTimeout:    minimumDuration(timeout, 4*time.Second),
 		ResponseHeaderTimeout:  minimumDuration(timeout, 5*time.Second),
 		MaxResponseHeaderBytes: 1 << 20,

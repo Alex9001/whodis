@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QHash>
 #include <QJsonObject>
 #include <QMainWindow>
 
@@ -19,6 +20,7 @@ class MainWindow final : public QMainWindow
 
 public:
     explicit MainWindow(QWidget *parent = nullptr);
+    ~MainWindow() override;
 
 protected:
     void closeEvent(QCloseEvent *event) override;
@@ -46,9 +48,10 @@ private slots:
     void handleProgress(const QJsonObject &progress);
 
 private:
-    void startOperation(const QString &operation);
+    void startOperation(const QString &operation, const QString &relatedTarget = {});
     void setBusy(bool busy);
     void updateActionState();
+    void showSaveError(const QString &message);
 
     EngineClient *m_engine;
     AdvancedDialog *m_advanced;
@@ -71,9 +74,9 @@ private:
     QAction *m_compareAction;
     QAction *m_traceAction;
     QString m_parseRequest;
+    QString m_parseInput;
     QString m_lookupRequest;
-    QString m_exportRequest;
-    QString m_exportPath;
+    QHash<QString, QString> m_pendingExports;
     QString m_resultToken;
     QString m_validKind;
     QStringList m_dnsTypes;

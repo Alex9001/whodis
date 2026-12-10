@@ -160,6 +160,9 @@ func parseRegistrationSubject(original, value string) (Subject, error) {
 		return Subject{Original: original, Canonical: strconv.FormatUint(n, 10), Kind: SubjectASN}, nil
 	}
 	if address, err := netip.ParseAddr(value); err == nil {
+		if address.Zone() != "" {
+			return Subject{}, lookupError(ErrorInvalidInput, "scoped IPv6 addresses are invalid registration targets", nil)
+		}
 		return Subject{Original: original, Canonical: address.String(), Kind: SubjectIP}, nil
 	}
 	if prefix, err := netip.ParsePrefix(value); err == nil {
@@ -190,6 +193,9 @@ func parseDNSSubject(original, value string, reverseIP bool) (Subject, error) {
 	canonical, err := ParseDNSName(value)
 	if err != nil {
 		return Subject{}, err
+	}
+	if isReverseSubject(Subject{Canonical: canonical}) {
+		canonical = mdns.Fqdn(canonical)
 	}
 	return Subject{Original: original, Canonical: canonical, Kind: SubjectDNSName}, nil
 }

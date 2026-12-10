@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -29,6 +30,7 @@ type storedResult struct {
 
 const (
 	maximumGUIBatchItems     = 1000
+	maximumActiveRuns        = 8
 	maximumStoredResults     = 20
 	maximumStoredResultBytes = 64 << 20
 	storedResultTTL          = 30 * time.Minute
@@ -40,7 +42,6 @@ type Server struct {
 	engine  engineRunner
 	input   io.Reader
 	output  io.Writer
-	logs    io.Writer
 
 	writeMutex  sync.Mutex
 	stateMutex  sync.Mutex
@@ -49,20 +50,24 @@ type Server struct {
 	resultIDs   []string
 	resultBytes int64
 	nextToken   atomic.Uint64
+	nextRun     atomic.Uint64
+	writeFailed chan struct{}
+	writeErr    error
 	group       sync.WaitGroup
 }
 
 // NewServerWithEngine constructs a protocol-v5 server with an explicitly
-// injected operation engine. The caller owns the engine and all streams.
-func NewServerWithEngine(version string, engine engineRunner, input io.Reader, output, logs io.Writer) *Server {
+// injected operation engine. A failed output closes a closable input to
+// interrupt pending reads. The caller owns the engine and streams otherwise.
+func NewServerWithEngine(version string, engine engineRunner, input io.Reader, output, _ io.Writer) *Server {
 	return &Server{
-		version: version,
-		engine:  engine,
-		input:   input,
-		output:  output,
-		logs:    logs,
-		cancels: make(map[string]context.CancelFunc),
-		results: make(map[string]storedResult),
+		version:     version,
+		writeFailed: make(chan struct{}),
+		engine:      engine,
+		input:       input,
+		output:      output,
+		cancels:     make(map[string]context.CancelFunc),
+		results:     make(map[string]storedResult),
 	}
 }
 
@@ -71,24 +76,78 @@ func (server *Server) Serve() error {
 	if server.engine == nil || server.input == nil || server.output == nil {
 		return fmt.Errorf("GUI engine requires an operation engine, input, and output")
 	}
-	scanner := bufio.NewScanner(server.input)
-	scanner.Buffer(make([]byte, 64<<10), 16<<20)
-	for scanner.Scan() {
-		var rpcRequest request
-		if err := json.Unmarshal(scanner.Bytes(), &rpcRequest); err != nil {
-			server.writeResponse(response{JSONRPC: "2.0", Error: &rpcError{Code: -32700, Message: "invalid JSON"}})
-			continue
+	lines := make(chan []byte)
+	readDone := make(chan error, 1)
+	go func() {
+		scanner := bufio.NewScanner(server.input)
+		scanner.Buffer(make([]byte, 64<<10), 16<<20)
+		for scanner.Scan() {
+			line := append([]byte(nil), scanner.Bytes()...)
+			select {
+			case lines <- line:
+			case <-server.writeFailed:
+				return
+			}
 		}
-		server.handle(rpcRequest)
+		readDone <- scanner.Err()
+	}()
+	var readErr error
+loop:
+	for {
+		select {
+		case <-server.writeFailed:
+			if closer, ok := server.input.(io.Closer); ok {
+				_ = closer.Close()
+			}
+			break loop
+		case readErr = <-readDone:
+			break loop
+		case line := <-lines:
+			server.handleLine(line)
+		}
 	}
 	server.cancelAll()
 	server.group.Wait()
-	return scanner.Err()
+	if server.writeErr != nil {
+		return server.writeErr
+	}
+	return readErr
+}
+
+func (server *Server) handleLine(line []byte) {
+	var fields map[string]json.RawMessage
+	if !json.Valid(line) {
+		server.writeError(json.RawMessage("null"), -32700, "invalid JSON", nil)
+		return
+	}
+	if err := json.Unmarshal(line, &fields); err != nil {
+		server.writeError(json.RawMessage("null"), -32600, "invalid JSON-RPC request", nil)
+		return
+	}
+	req := request{ID: fields["id"], Params: fields["params"]}
+	_ = json.Unmarshal(fields["jsonrpc"], &req.JSONRPC)
+	_ = json.Unmarshal(fields["method"], &req.Method)
+	server.handle(req)
+}
+
+// The envelope decoder has already checked JSON syntax. Keep numbers in their
+// original representation so even large integer IDs round-trip exactly.
+func validID(id json.RawMessage) bool {
+	if len(id) == 0 || string(id) == "null" {
+		return true
+	}
+	if id[0] == '"' {
+		var value string
+		return json.Unmarshal(id, &value) == nil && len(value) <= 256
+	}
+	return id[0] == '-' || (id[0] >= '0' && id[0] <= '9')
 }
 
 func (server *Server) handle(rpcRequest request) {
-	if rpcRequest.JSONRPC != "2.0" || rpcRequest.Method == "" {
-		server.writeError(rpcRequest.ID, -32600, "invalid JSON-RPC request", nil)
+	params := rpcRequest.Params
+	if !validID(rpcRequest.ID) || rpcRequest.JSONRPC != "2.0" || rpcRequest.Method == "" ||
+		(len(params) != 0 && params[0] != '{' && params[0] != '[') {
+		server.writeError(json.RawMessage("null"), -32600, "invalid JSON-RPC request", nil)
 		return
 	}
 	switch rpcRequest.Method {
@@ -132,7 +191,11 @@ func (server *Server) handle(rpcRequest request) {
 			server.writeError(rpcRequest.ID, -32602, err.Error(), nil)
 			return
 		}
-		canceled := server.cancel(params.RequestID)
+		if len(params.RequestID) == 0 || !validID(params.RequestID) {
+			server.writeError(rpcRequest.ID, -32602, "invalid request_id", nil)
+			return
+		}
+		canceled := server.cancel(runKey(params.RequestID))
 		server.writeResult(rpcRequest.ID, map[string]bool{"canceled": canceled})
 	case "export":
 		var params exportParams
@@ -249,10 +312,10 @@ func validateRunParams(params runParams) error {
 }
 
 func (server *Server) startRun(id json.RawMessage, params runParams) {
-	requestID, ok := stringID(id)
-	if !ok {
-		server.writeError(id, -32600, "run id must be a string", nil)
-		return
+	runNumber := server.nextRun.Add(1)
+	requestID := runKey(id)
+	if id == nil {
+		requestID = fmt.Sprintf("notification:%d", runNumber)
 	}
 	var retryBase *storedResult
 	if params.BaseToken != "" {
@@ -275,6 +338,11 @@ func (server *Server) startRun(id json.RawMessage, params runParams) {
 	}
 
 	server.stateMutex.Lock()
+	if len(server.cancels) >= maximumActiveRuns {
+		server.stateMutex.Unlock()
+		server.writeError(id, -32000, "too many active runs", nil)
+		return
+	}
 	if _, exists := server.cancels[requestID]; exists {
 		server.stateMutex.Unlock()
 		server.writeError(id, -32600, "run id is already active", nil)
@@ -305,14 +373,14 @@ func (server *Server) startRun(id json.RawMessage, params runParams) {
 		diagnose.Timeout = timeout
 		diagnose.DNS = params.DNS
 		request := whodis.Request{
-			ID: fmt.Sprintf("%s-%d", requestID, index), Operation: params.Operation,
+			ID: fmt.Sprintf("run-%d-%d", runNumber, index), Operation: params.Operation,
 			Target: target, Timeout: timeout, DNS: params.DNS, Diagnose: diagnose,
 			Registration: whodis.LookupOptions{Protocol: protocol, Fallback: fallback, Server: strings.TrimSpace(params.Server), Timeout: timeout, RefreshBootstrap: params.RefreshBootstrap},
 		}
 		if params.Operation == whodis.OperationInvestigate {
 			investigation := params.Investigation
 			investigation.DNS = params.DNS
-			investigation.OTXToken = os.Getenv("WHODIS_OTX_API_KEY")
+			investigation.OTXToken = inheritedOTXToken(investigation.OTXEndpoint)
 			request.Investigation = investigation
 		}
 		requests[index] = request
@@ -321,17 +389,24 @@ func (server *Server) startRun(id json.RawMessage, params runParams) {
 	go func() {
 		defer server.group.Done()
 		defer server.removeCancel(requestID)
+		defer cancel()
 		batch, err := server.engine.RunBatch(runContext, whodis.BatchRequest{
 			Requests: requests, Workers: params.Workers,
 			OnProgress: func(event whodis.ProgressEvent) {
+				if len(id) == 0 {
+					return
+				}
 				server.writeNotification("progress", map[string]any{
-					"request_id": requestID, "operation": event.Operation, "target": event.Target,
+					"request_id": id, "operation": event.Operation, "target": event.Target,
 					"stage": event.Stage, "completed": event.Completed, "total": event.Total,
 				})
 			},
 		})
 		if err != nil {
 			server.writeLookupError(id, err)
+			return
+		}
+		if id == nil {
 			return
 		}
 		batch, inputs := mergeRetryResult(batch, params, retryBase)
@@ -354,12 +429,24 @@ func (server *Server) writeLookupError(id json.RawMessage, err error) {
 	server.writeError(id, -32000, err.Error(), nil)
 }
 
-func stringID(raw json.RawMessage) (string, bool) {
-	var value string
-	if err := json.Unmarshal(raw, &value); err != nil || value == "" {
-		return "", false
+func runKey(id json.RawMessage) string {
+	if len(id) > 0 && id[0] == '"' {
+		var value string
+		_ = json.Unmarshal(id, &value)
+		return "string:" + value
 	}
-	return value, true
+	return string(id)
+}
+
+func inheritedOTXToken(endpoint string) string {
+	if endpoint = strings.TrimSpace(endpoint); endpoint != "" {
+		u, err := url.Parse(endpoint)
+		if err != nil || u.Scheme != "https" || u.User != nil ||
+			!(strings.EqualFold(u.Host, "otx.alienvault.com") || strings.EqualFold(u.Host, "otx.alienvault.com:443")) {
+			return ""
+		}
+	}
+	return os.Getenv("WHODIS_OTX_API_KEY")
 }
 
 func (server *Server) cancel(requestID string) bool {
@@ -423,9 +510,19 @@ func mergeRetryResult(batch whodis.BatchReport, params runParams, base *storedRe
 	}
 	merged := append([]whodis.Report(nil), base.reportBatch.Reports...)
 	for offset, index := range params.ReplaceIndices {
-		merged[index] = batch.Reports[offset]
+		if offset < len(batch.Reports) && !canceledRetrySlot(batch.Reports[offset]) {
+			merged[index] = batch.Reports[offset]
+		}
 	}
 	return whodis.BatchReport{SchemaVersion: whodis.ReportSchemaVersion, Reports: merged}, append([]string(nil), base.inputs...)
+}
+
+func canceledRetrySlot(report whodis.Report) bool {
+	if report.Registration != nil || report.DNS != nil || report.Diagnosis != nil || report.Investigation != nil || len(report.Findings) != 0 || len(report.Errors) != 1 {
+		return false
+	}
+	failure := report.Errors[0]
+	return failure.Kind == whodis.ErrorCanceled || failure.Message == context.Canceled.Error()
 }
 
 func (server *Server) storeReportResult(batch whodis.BatchReport, inputs []string) (string, error) {
@@ -487,7 +584,9 @@ func (server *Server) writeError(id json.RawMessage, code int, message string, d
 }
 
 func (server *Server) writeResponse(message response) {
-	server.write(message)
+	if len(message.ID) != 0 {
+		server.write(message)
+	}
 }
 
 func (server *Server) writeNotification(method string, params any) {
@@ -497,7 +596,10 @@ func (server *Server) writeNotification(method string, params any) {
 func (server *Server) write(message any) {
 	server.writeMutex.Lock()
 	defer server.writeMutex.Unlock()
-	if err := json.NewEncoder(server.output).Encode(message); err != nil && server.logs != nil {
-		fmt.Fprintln(server.logs, "whodis-gui-engine:", err)
+	if server.writeErr == nil {
+		server.writeErr = json.NewEncoder(server.output).Encode(message)
+		if server.writeErr != nil {
+			close(server.writeFailed)
+		}
 	}
 }

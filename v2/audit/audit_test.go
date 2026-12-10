@@ -199,6 +199,8 @@ func TestDiffCanonicalizesEquivalentRequestScope(t *testing.T) {
 	before := snapshotFixture(t, 300, nil)
 	after := snapshotFixture(t, 300, nil)
 	before.Requests[0].Target = "EXAMPLE.TEST"
+	before.Requests[0].DNS.Strategy = whodis.ResolverAll
+	after.Requests[0].DNS.Strategy = whodis.ResolverAll
 	before.Requests[0].DNS.Types = []string{"mx", "A"}
 	before.Requests[0].DNS.Resolvers = []string{"system://z", "system://a"}
 	after.Requests[0].DNS.Types = []string{"A", "MX"}
@@ -379,5 +381,236 @@ func TestAllowedDiffPathUsesExactAndPrefixPatterns(t *testing.T) {
 	}
 	if pathAllowed("/reports/1/dns/records/1", []string{"/reports/0/dns/*"}) {
 		t.Fatal("prefix pattern allowed unrelated path")
+	}
+}
+
+func TestStoreRejectsExternalAndMismatchedSnapshots(t *testing.T) {
+	store := FileStore{Directory: t.TempDir()}
+	snapshot := snapshotFixture(t, 300, nil)
+	original, err := store.Put(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err := os.ReadFile(original)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{filepath.Join(t.TempDir(), "explicit.json"), filepath.Join(store.Directory, "snap_20010101T000000Z_00000000.whodis.json")} {
+		if err := os.WriteFile(path, payload, 0600); err != nil {
+			t.Fatal(err)
+		}
+		explicit, err := ReadSnapshotFile(path)
+		if err != nil || explicit.ID != snapshot.ID {
+			t.Fatalf("explicit read %q: %v", path, err)
+		}
+		for _, ref := range []string{path, filepath.Base(path)} {
+			if _, err := store.Get(ref); err == nil {
+				t.Errorf("Get accepted %q", ref)
+			}
+			if err := store.Remove(ref); err == nil {
+				t.Errorf("Remove accepted %q", ref)
+			}
+		}
+	}
+	items, err := store.List()
+	if err != nil || len(items) != 1 || items[0].Path != original {
+		t.Fatalf("list: %#v, %v", items, err)
+	}
+	if err := store.Remove(snapshot.Label); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestConcurrentSnapshotPublication(t *testing.T) {
+	store := FileStore{Directory: t.TempDir()}
+	snapshot := snapshotFixture(t, 300, nil)
+	results := make(chan error, 2)
+	for _, label := range []string{"first", "second"} {
+		value := snapshot
+		value.Label = label
+		go func() { _, err := store.Put(value); results <- err }()
+	}
+	first, second := <-results, <-results
+	if (first == nil) == (second == nil) {
+		t.Fatalf("publication errors = %v, %v", first, second)
+	}
+}
+
+func TestStoreRejectsSymlinks(t *testing.T) {
+	store := FileStore{Directory: t.TempDir()}
+	snapshot := snapshotFixture(t, 300, nil)
+	path := filepath.Join(store.Directory, snapshot.ID+".whodis.json")
+	target := filepath.Join(t.TempDir(), "target.json")
+	if err := os.Symlink(target, path); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if _, err := store.Put(snapshot); err == nil {
+		t.Fatal("replaced dangling symlink")
+	}
+	payload, err := json.Marshal(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, payload, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadSnapshotFile(path); err == nil {
+		t.Fatal("read through symlink")
+	}
+	if _, err := store.Get(snapshot.ID); err == nil {
+		t.Fatal("Get followed symlink")
+	}
+	if err := store.Remove(snapshot.ID); err == nil {
+		t.Fatal("removed symlink")
+	}
+	if items, err := store.List(); err != nil || len(items) != 0 {
+		t.Fatalf("list %#v: %v", items, err)
+	}
+}
+
+func TestBoundedAuditFileReads(t *testing.T) {
+	snapshot := snapshotFixture(t, 300, nil)
+	data, err := json.Marshal(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := FileStore{Directory: t.TempDir()}
+	path := filepath.Join(store.Directory, snapshot.ID+".whodis.json")
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(path, maxSnapshotBytes+1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Get(snapshot.ID); err == nil || !strings.Contains(err.Error(), "bytes") {
+		t.Fatalf("oversized snapshot: %v", err)
+	}
+	if _, err := LoadPolicy(path); err == nil || !strings.Contains(err.Error(), "2097152") {
+		t.Fatalf("oversized policy: %v", err)
+	}
+	if _, err := LoadPolicy(store.Directory); err == nil {
+		t.Fatal("accepted directory policy")
+	}
+	if _, err := decodePolicy([]byte("policy_schema_version: 1\n---\npolicy_schema_version: 1\n")); err == nil {
+		t.Fatal("accepted trailing YAML document")
+	}
+}
+
+func TestSnapshotSanitizesEmbeddedErrorURLs(t *testing.T) {
+	original := snapshotFixture(t, 300, nil)
+	const message = `Get "https://private-user:password@resolver.test/query?key=secret": request failed`
+	report := &original.Batch.Reports[0]
+	report.Errors = []whodis.OperationError{{Message: message}}
+	report.DNS.Messages[0].Error = message
+	report.DNS.Warnings = []string{message}
+	report.Diagnosis = &whodis.DiagnosisReport{HTTP: []whodis.HTTPProbe{{Error: message}}}
+	requests, err := original.RequestsForReplay()
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved, err := NewSnapshot(requests, original.Batch, GeneratorInfo{}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, snapshot := range []Snapshot{original.Sanitized(), saved} {
+		data, err := json.Marshal(snapshot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, secret := range []string{"private-user", "password", "key=secret"} {
+			if strings.Contains(string(data), secret) {
+				t.Fatalf("snapshot retained %q", secret)
+			}
+		}
+		if !strings.Contains(snapshot.Batch.Reports[0].Errors[0].Message, "https://resolver.test/query") {
+			t.Fatal("lost sanitized endpoint")
+		}
+	}
+	if report.Errors[0].Message != message {
+		t.Fatal("mutated source error")
+	}
+}
+
+func TestCustomPolicyMatchesOwnerAndRData(t *testing.T) {
+	report := snapshotFixture(t, 300, []whodis.DNSRecord{
+		{Name: "sub.example.test", Type: "NS", Value: "ns.sub.test"},
+		{Name: "EXAMPLE.TEST.", Type: "NS", Value: "ns.test.example."},
+		{Name: "sub.example.test", Type: "MX", Value: "10 other.test."},
+		{Name: "example.test", Type: "MX", Value: "bad invalid.test."},
+		{Name: "example.test", Type: "MX", Value: "10 mail.test."},
+		{Name: "sub.example.test", Type: "A", Value: "192.0.2.1"},
+		{Name: "example.test", Type: "TXT", Value: "Abc"},
+	}).Batch.Reports[0]
+	report.Findings = []whodis.Finding{{Severity: whodis.SeverityWarning}}
+	for _, tc := range []struct {
+		kind, config string
+		want         CheckStatus
+	}{
+		{"expected_nameserver", `{"value":"NS.TEST.EXAMPLE"}`, CheckPass},
+		{"expected_nameserver", `{"value":"ns.test"}`, CheckFail},
+		{"expected_nameserver", `{"value":"ns.sub.test"}`, CheckFail},
+		{"expected_mx", `{"value":"MAIL.TEST"}`, CheckPass},
+		{"expected_mx", `{"value":"other.test"}`, CheckFail},
+		{"expected_mx", `{"value":"invalid.test"}`, CheckFail},
+		{"required_dns_record", `{"type":"mx","value":"20 mail.test"}`, CheckFail},
+		{"required_dns_record", `{"type":"mx","value":"010 MAIL.TEST"}`, CheckPass},
+		{"required_dns_record", `{"type":"A"}`, CheckFail},
+		{"required_dns_record", `{"type":"TXT","value":"abc"}`, CheckFail},
+		{"maximum_finding_severity", `{"severity":" WARNING "}`, CheckPass},
+	} {
+		rule := Rule{ID: "test", Type: tc.kind, Severity: whodis.SeverityError, Config: json.RawMessage(tc.config)}
+		if err := validateRuleConfig(rule); err != nil {
+			t.Fatal(err)
+		}
+		if got := evaluateCustomRule(report, rule); got.Status != tc.want {
+			t.Errorf("%s %s = %s", tc.kind, tc.config, got.Status)
+		}
+	}
+	if err := validateRuleConfig(Rule{Type: "required_dns_record", Config: json.RawMessage(`{"type":"A","value":123}`)}); err == nil {
+		t.Fatal("accepted non-string value")
+	}
+}
+
+func TestScopeDefaultsAndOrdering(t *testing.T) {
+	left := snapshotFixture(t, 300, nil).Requests[0]
+	right := left
+	on := true
+	right.DNS.Recursive = &on
+	right.Timeout = "1s"
+	right.DNS.Strategy = whodis.ResolverFirst
+	left.DNS.Resolvers = []string{"first", "second"}
+	right.DNS.Resolvers = []string{"first", "second"}
+	assertSame := func(want bool) {
+		t.Helper()
+		a, err := canonicalRequestScope(left)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := canonicalRequestScope(right)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if (a == b) != want {
+			t.Fatalf("scopes: %s / %s", a, b)
+		}
+	}
+	assertSame(true)
+	right.DNS.Resolvers = []string{"second", "first"}
+	assertSame(false)
+	left.DNS.Resolvers, right.DNS.Resolvers = nil, nil
+	left.Operation, right.Operation = whodis.OperationDNSTrace, whodis.OperationDNSTrace
+	left.DNS.Types, right.DNS.Types = []string{"a", "mx"}, []string{"MX", "A"}
+	assertSame(false)
+}
+
+func TestWholeInspectFailureIsUncertain(t *testing.T) {
+	before := snapshotFixture(t, 300, nil)
+	after := before.Sanitized()
+	report := &after.Batch.Reports[0]
+	report.Registration, report.DNS = nil, nil
+	report.Errors = []whodis.OperationError{{Provider: "inspect", Operation: whodis.OperationInspect, Message: "incomplete"}}
+	diff, err := Diff(before, after, DiffOptions{})
+	if err != nil || len(diff.Changes) != 0 || len(diff.Warnings) == 0 {
+		t.Fatalf("diff %#v, %v", diff, err)
 	}
 }

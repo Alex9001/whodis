@@ -158,10 +158,12 @@ void HelpDialog::filterTopics(const QString &text)
         if (visible && firstVisible < 0)
             firstVisible = index;
     }
-    if (firstVisible >= 0 && (m_topics->currentItem() == nullptr || m_topics->currentItem()->isHidden()))
-        m_topics->setCurrentRow(firstVisible);
     if (firstVisible < 0)
         m_content->setPlainText(tr("No help topics match “%1”.").arg(needle));
+    else if (m_topics->currentItem() == nullptr || m_topics->currentItem()->isHidden())
+        m_topics->setCurrentRow(firstVisible);
+    else
+        showSelectedTopic();
 }
 
 void HelpDialog::showSelectedTopic()

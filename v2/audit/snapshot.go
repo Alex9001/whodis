@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 
@@ -43,8 +44,16 @@ func sanitizeRequest(request whodis.Request) ReplayRequest {
 	if request.Timeout > 0 {
 		timeout = request.Timeout.String()
 	}
-	dns := request.DNS
-	dns.Resolvers = append([]string(nil), request.DNS.Resolvers...)
+	return ReplayRequest{
+		Operation: request.Operation, Target: request.Target, Timeout: timeout,
+		Registration: RegistrationOptions{Protocol: request.Registration.Protocol, Fallback: request.Registration.Fallback, Server: sanitizeSnapshotEndpoint(request.Registration.Server), RefreshBootstrap: request.Registration.RefreshBootstrap},
+		DNS:          sanitizeDNSOptions(request.DNS), Diagnose: ReplayDiagnoseOptions{Trace: request.Diagnose.Trace, Remote: request.Diagnose.Remote, MaxAddresses: request.Diagnose.MaxAddresses},
+		Investigation: ReplayInvestigationOptions{RelatedLimit: request.Investigation.RelatedLimit, LinkProviders: append([]string(nil), request.Investigation.LinkProviders...), ExternalLinkTemplate: request.Investigation.ExternalLinkTemplate},
+	}
+}
+
+func sanitizeDNSOptions(dns whodis.DNSOptions) whodis.DNSOptions {
+	dns.Resolvers = append([]string(nil), dns.Resolvers...)
 	dns.Transfer.TSIGSecret = ""
 	dns.GlobalpingToken = ""
 	dns.GlobalpingHTTPClient = nil
@@ -52,12 +61,20 @@ func sanitizeRequest(request whodis.Request) ReplayRequest {
 	for index := range dns.Resolvers {
 		dns.Resolvers[index] = sanitizeSnapshotEndpoint(dns.Resolvers[index])
 	}
-	return ReplayRequest{
-		Operation: request.Operation, Target: request.Target, Timeout: timeout,
-		Registration: RegistrationOptions{Protocol: request.Registration.Protocol, Fallback: request.Registration.Fallback, Server: sanitizeSnapshotEndpoint(request.Registration.Server), RefreshBootstrap: request.Registration.RefreshBootstrap},
-		DNS:          dns, Diagnose: ReplayDiagnoseOptions{Trace: request.Diagnose.Trace, Remote: request.Diagnose.Remote, MaxAddresses: request.Diagnose.MaxAddresses},
-		Investigation: ReplayInvestigationOptions{RelatedLimit: request.Investigation.RelatedLimit, LinkProviders: append([]string(nil), request.Investigation.LinkProviders...), ExternalLinkTemplate: request.Investigation.ExternalLinkTemplate},
+	return dns
+}
+
+// Sanitized returns a copy suitable for storing an imported snapshot while
+// preserving its identity and observation time.
+func (snapshot Snapshot) Sanitized() Snapshot {
+	snapshot.Requests = append([]ReplayRequest(nil), snapshot.Requests...)
+	for i := range snapshot.Requests {
+		request := &snapshot.Requests[i]
+		request.DNS = sanitizeDNSOptions(request.DNS)
+		request.Registration.Server = sanitizeSnapshotEndpoint(request.Registration.Server)
 	}
+	snapshot.Batch = sanitizeBatch(snapshot.Batch)
+	return snapshot
 }
 
 func sanitizeBatch(batch whodis.BatchReport) whodis.BatchReport {
@@ -67,6 +84,12 @@ func sanitizeBatch(batch whodis.BatchReport) whodis.BatchReport {
 	for reportIndex := range sanitized.Reports {
 		report := &sanitized.Reports[reportIndex]
 		report.RequestID = ""
+		for i := range report.Errors {
+			report.Errors[i].Message = sanitizeErrorText(report.Errors[i].Message)
+		}
+		if report.Investigation != nil {
+			sanitizeWarnings(report.Investigation.Warnings)
+		}
 		if report.Registration != nil {
 			report.Registration.Route.Endpoint = sanitizeSnapshotEndpoint(report.Registration.Route.Endpoint)
 			if report.Registration.FallbackFrom != nil {
@@ -79,25 +102,38 @@ func sanitizeBatch(batch whodis.BatchReport) whodis.BatchReport {
 		}
 		sanitizeDNS(report.DNS)
 		if report.Diagnosis != nil {
+			sanitizeWarnings(report.Diagnosis.Warnings)
 			sanitizeDNS(report.Diagnosis.DNS)
 			sanitizeDNS(report.Diagnosis.Delegation)
 			for index := range report.Diagnosis.Reachability {
-				report.Diagnosis.Reachability[index].Duration = 0
+				probe := &report.Diagnosis.Reachability[index]
+				probe.Duration = 0
+				probe.Error = sanitizeErrorText(probe.Error)
 			}
 			for index := range report.Diagnosis.HTTP {
-				report.Diagnosis.HTTP[index].Duration = 0
+				probe := &report.Diagnosis.HTTP[index]
+				probe.Duration = 0
+				probe.Error = sanitizeErrorText(probe.Error)
 			}
 			for index := range report.Diagnosis.TLS {
-				report.Diagnosis.TLS[index].Duration = 0
+				probe := &report.Diagnosis.TLS[index]
+				probe.Duration = 0
+				probe.Error = sanitizeErrorText(probe.Error)
 			}
 			for index := range report.Diagnosis.Mail {
-				report.Diagnosis.Mail[index].Duration = 0
+				probe := &report.Diagnosis.Mail[index]
+				probe.Duration = 0
+				probe.Error = sanitizeErrorText(probe.Error)
 			}
 			for index := range report.Diagnosis.Services {
-				report.Diagnosis.Services[index].Duration = 0
+				probe := &report.Diagnosis.Services[index]
+				probe.Duration = 0
+				probe.Error = sanitizeErrorText(probe.Error)
 			}
 			for index := range report.Diagnosis.Path {
-				report.Diagnosis.Path[index].Duration = 0
+				probe := &report.Diagnosis.Path[index]
+				probe.Duration = 0
+				probe.Error = sanitizeErrorText(probe.Error)
 			}
 		}
 	}
@@ -108,7 +144,15 @@ func sanitizeDNS(result *whodis.DNSOperationResult) {
 	if result == nil {
 		return
 	}
+	sanitizeWarnings(result.Warnings)
+	for _, section := range []*whodis.DNSResult{result.Inventory, result.Transfer} {
+		if section != nil {
+			sanitizeWarnings(section.Warnings)
+		}
+	}
 	for index := range result.Messages {
+		result.Messages[index].Error = sanitizeErrorText(result.Messages[index].Error)
+		sanitizeWarnings(result.Messages[index].ExtendedErrors)
 		result.Messages[index].Raw = nil
 		result.Messages[index].ID = 0
 		result.Messages[index].Duration = 0
@@ -116,10 +160,12 @@ func sanitizeDNS(result *whodis.DNSOperationResult) {
 		result.Messages[index].Server = sanitizeSnapshotEndpoint(result.Messages[index].Server)
 	}
 	for index := range result.Trace {
+		result.Trace[index].Error = sanitizeErrorText(result.Trace[index].Error)
 		result.Trace[index].Duration = 0
 		result.Trace[index].Server = sanitizeSnapshotEndpoint(result.Trace[index].Server)
 	}
 	for index := range result.Remote {
+		result.Remote[index].Error = sanitizeErrorText(result.Remote[index].Error)
 		result.Remote[index].Resolver = sanitizeSnapshotEndpoint(result.Remote[index].Resolver)
 	}
 }
@@ -173,14 +219,26 @@ func replayUsesCustomEndpoints(request ReplayRequest) bool {
 	return false
 }
 
+var errorURL = regexp.MustCompile(`[a-zA-Z][a-zA-Z0-9+.-]*://[^[:space:]"<>]+`)
+
+func sanitizeWarnings(warnings []string) {
+	for i := range warnings {
+		warnings[i] = sanitizeErrorText(warnings[i])
+	}
+}
+
+func sanitizeErrorText(message string) string {
+	return errorURL.ReplaceAllStringFunc(message, sanitizeSnapshotEndpoint)
+}
+
 func sanitizeSnapshotEndpoint(value string) string {
 	value = strings.TrimSpace(value)
-	if value == "" || !strings.Contains(value, "://") || strings.HasPrefix(strings.ToLower(value), "sdns://") {
+	if value == "" || !strings.Contains(value, "://") {
 		return value
 	}
 	parsed, err := url.Parse(value)
 	if err != nil {
-		return value
+		return "[redacted URL]"
 	}
 	parsed.User = nil
 	parsed.RawQuery = ""

@@ -72,11 +72,11 @@ jobs:
           sh -n scripts/collect-qt-licenses.sh
           sh -n scripts/collect-go-licenses.sh
           sh -n scripts/bundle-sboms.sh
-      - name: Test AppImage update validation
+      - name: Test packaging validators
         run: |
           sudo apt-get update
           sudo apt-get install -y zsync
-          python3 -m unittest discover -s scripts -p 'test_check_*.py'
+          python3 -m unittest discover -s scripts -p 'test_*.py'
       - name: Validate AUR template rendering
         run: |
           aur_test_dir="$(mktemp -d)"
@@ -182,21 +182,22 @@ jobs:
           go-version: ${{ env.GO_VERSION }}
           cache-dependency-path: v2/go.sum
       - name: Test Windows build
-        run: go -C v2 test ./...
-      - name: Parse installer
+        run: |
+          go -C v2 test ./...
+          if ($LASTEXITCODE -ne 0) { throw "Windows Go tests failed ($LASTEXITCODE)" }
+      - name: Parse PowerShell scripts
         shell: pwsh
         run: |
           $tokens = $null
           $parseErrors = $null
-          [System.Management.Automation.Language.Parser]::ParseFile(
-            (Resolve-Path "scripts/install.ps1"),
-            [ref] $tokens,
-            [ref] $parseErrors
-          ) | Out-Null
-
-          if ($parseErrors.Count -gt 0) {
-            $parseErrors | ForEach-Object { Write-Host "::error::$($_.Message)" }
-            throw "PowerShell installer has syntax errors."
+          foreach ($script in Get-ChildItem scripts/*.ps1 -File) {
+            [System.Management.Automation.Language.Parser]::ParseFile(
+              $script.FullName, [ref] $tokens, [ref] $parseErrors
+            ) | Out-Null
+            if ($parseErrors.Count -gt 0) {
+              $parseErrors | ForEach-Object { Write-Host "::error::$($_.Message)" }
+              throw "PowerShell syntax error in $($script.Name)"
+            }
           }
 
       - name: Exercise installer with a local release
@@ -220,6 +221,24 @@ jobs:
           if (-not (Test-Path -LiteralPath (Join-Path $install "whodis.exe"))) {
             throw "PowerShell installer did not place whodis.exe in the requested directory."
           }
+
+      - name: Exercise NSIS fresh install and upgrade
+        shell: pwsh
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP 'Whodis staged files'
+          New-Item -ItemType Directory -Path "$stage/platforms", "$stage/licenses/nested" | Out-Null
+          foreach ($name in 'whodis-gui.exe', 'whodis-gui-engine.exe', 'platforms/qwindows.dll', 'licenses/nested/license.txt') {
+            Set-Content -LiteralPath "$stage/$name" -Value "staged $name"
+          }
+          $manifest = Join-Path $env:RUNNER_TEMP 'uninstall.nsh'
+          python scripts/nsis-manifest.py $stage $manifest
+          if ($LASTEXITCODE -ne 0) { throw "Uninstall manifest generation failed ($LASTEXITCODE)" }
+          $setup = Join-Path $env:RUNNER_TEMP 'ci-setup.exe'
+          $makensis = & ./scripts/install-nsis.ps1
+          & $makensis "/DAPP_SOURCE=$stage" "/DUNINSTALL_MANIFEST=$manifest" `
+            "/DAPP_ICON=$PWD/desktop/resources/whodis.ico" "/DOUTPUT_FILE=$setup" desktop/packaging/windows/installer.nsi
+          if ($LASTEXITCODE -ne 0) { throw "NSIS compilation failed ($LASTEXITCODE)" }
+          & ./scripts/test-windows-installer.ps1 -SetupExe $setup -StageDir $stage -Makensis $makensis
 
   desktop-linux:
     name: Test Qt desktop application

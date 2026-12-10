@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"strings"
 	"time"
@@ -750,26 +751,19 @@ func openOutput(path string, force bool, stdout io.Writer) (io.Writer, func() er
 	if path == "" || path == "-" {
 		return stdout, func() error { return nil }, nil
 	}
-	if !force {
-		// #nosec G703 -- the CLI intentionally accepts a user-selected output path.
-		if _, err := os.Stat(path); err == nil {
-			return nil, func() error { return nil }, fmt.Errorf("could not open %s: file exists (use --force to replace it)", path)
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return nil, func() error { return nil }, fmt.Errorf("could not inspect %s: %w", path, err)
-		}
+	info, err := os.Lstat(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, nil, fmt.Errorf("could not inspect %s: %w", path, err)
+	}
+	if info != nil && !force {
+		return nil, nil, fmt.Errorf("could not open %s: file exists (use --force to replace it)", path)
 	}
 	directory := filepath.Dir(path)
 	file, err := os.CreateTemp(directory, ".whodis-output-*.tmp")
 	if err != nil {
 		return nil, func() error { return nil }, fmt.Errorf("could not create temporary output beside %s: %w", path, err)
 	}
-	if err := file.Chmod(0o644); err != nil {
-		_ = file.Close()
-		// #nosec G703 -- CreateTemp returned this exact path in the selected directory.
-		_ = os.Remove(file.Name())
-		return nil, func() error { return nil }, fmt.Errorf("could not set output permissions: %w", err)
-	}
-	output := &atomicOutput{file: file, temporary: file.Name(), destination: path}
+	output := &atomicOutput{file: file, temporary: file.Name(), destination: path, force: force}
 	return output, output.commit, nil
 }
 
@@ -778,6 +772,7 @@ type atomicOutput struct {
 	temporary   string
 	destination string
 	finished    bool
+	force       bool
 }
 
 func (output *atomicOutput) Write(payload []byte) (int, error) {
@@ -791,24 +786,33 @@ func (output *atomicOutput) commit() error {
 	if output == nil || output.finished {
 		return nil
 	}
-	output.finished = true
+	defer output.abort()
+	if output.force && runtime.GOOS != "windows" {
+		info, err := os.Lstat(output.destination)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if info != nil && info.Mode().IsRegular() {
+			// Keep private output within the existing owner's permissions.
+			if err := output.file.Chmod(0o600 & info.Mode().Perm()); err != nil {
+				return err
+			}
+		}
+	}
 	if err := output.file.Sync(); err != nil {
-		_ = output.file.Close()
-		// #nosec G703 -- temporary is captured directly from CreateTemp.
-		_ = os.Remove(output.temporary)
 		return err
 	}
 	if err := output.file.Close(); err != nil {
-		// #nosec G703 -- temporary is captured directly from CreateTemp.
-		_ = os.Remove(output.temporary)
 		return err
 	}
-	if err := replaceConfigFile(output.temporary, output.destination); err != nil {
-		// #nosec G703 -- temporary is captured directly from CreateTemp.
-		_ = os.Remove(output.temporary)
-		return err
+	if output.force {
+		if err := replaceConfigFile(output.temporary, output.destination); err != nil {
+			return err
+		}
+		output.finished = true
+		return nil
 	}
-	return nil
+	return os.Link(output.temporary, output.destination)
 }
 
 func (output *atomicOutput) abort() {

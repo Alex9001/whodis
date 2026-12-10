@@ -488,6 +488,7 @@ func (provider *nativeInvestigationProvider) safeHTTPClient() *http.Client {
 
 func safeInvestigationHTTPClient(policy NetworkPolicy) *http.Client {
 	transport := &http.Transport{
+		DisableKeepAlives:      true,
 		TLSHandshakeTimeout:    4 * time.Second,
 		ResponseHeaderTimeout:  5 * time.Second,
 		MaxResponseHeaderBytes: 1 << 20,
@@ -1756,6 +1757,21 @@ func (provider *otxEnrichmentProvider) query(ctx context.Context, client *http.C
 	request.Header.Set("User-Agent", productUserAgent())
 	if strings.TrimSpace(token) != "" {
 		request.Header.Set("X-OTX-API-KEY", strings.TrimSpace(token))
+		guarded := *client
+		previous := guarded.CheckRedirect
+		guarded.CheckRedirect = func(next *http.Request, via []*http.Request) error {
+			if next.URL.Scheme != request.URL.Scheme || !strings.EqualFold(next.URL.Hostname(), request.URL.Hostname()) || httpOriginPort(next.URL) != httpOriginPort(request.URL) {
+				return errors.New("OTX redirect changed origin")
+			}
+			if len(via) >= maximumInvestigationRedirects {
+				return errors.New("too many OTX redirects")
+			}
+			if previous != nil {
+				return previous(next, via)
+			}
+			return nil
+		}
+		client = &guarded
 	}
 	response, err := client.Do(request)
 	if err != nil {
@@ -1812,6 +1828,16 @@ func (provider *otxEnrichmentProvider) query(ctx context.Context, client *http.C
 		result.Total = len(result.Related)
 	}
 	return result, nil
+}
+
+func httpOriginPort(u *url.URL) string {
+	if port := u.Port(); port != "" {
+		return port
+	}
+	if u.Scheme == "https" {
+		return "443"
+	}
+	return "80"
 }
 
 func validateEnrichmentEndpoint(ctx context.Context, endpoint string, policy NetworkPolicy) error {

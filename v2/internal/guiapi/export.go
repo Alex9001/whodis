@@ -30,10 +30,10 @@ func renderExport(batch whodis.BatchResult, params exportParams) (exportResult, 
 		err = whodis.RenderBatch(&output, batch, whodis.FormatPlain, whodis.BatchRenderOptions{})
 		return exportResult{Content: output.String(), MIME: "text/plain", Extension: "txt"}, err
 	case "tsv":
-		err = whodis.RenderBatch(&output, batch, whodis.FormatPlain, whodis.BatchRenderOptions{Fields: fields})
+		err = renderCSV(&output, batch, fields, '\t')
 		return exportResult{Content: output.String(), MIME: "text/tab-separated-values", Extension: "tsv"}, err
 	case "csv":
-		err = renderCSV(&output, batch, fields)
+		err = renderCSV(&output, batch, fields, ',')
 		return exportResult{Content: output.String(), MIME: "text/csv", Extension: "csv"}, err
 	case "raw":
 		err = whodis.RenderBatch(&output, batch, whodis.FormatRaw, whodis.BatchRenderOptions{})
@@ -106,7 +106,7 @@ func renderReportCSV(output *bytes.Buffer, batch whodis.BatchReport, comma rune)
 		for _, operationError := range report.Errors {
 			errorValues = append(errorValues, string(operationError.Kind)+": "+operationError.Message)
 		}
-		if err := writer.Write([]string{report.Subject.Canonical, string(report.Operation), expiration, registrar, fmt.Sprint(dnsRecords), fmt.Sprint(findings), strings.Join(errorValues, "; ")}); err != nil {
+		if err := writeSpreadsheetRow(writer, []string{report.Subject.Canonical, string(report.Operation), expiration, registrar, fmt.Sprint(dnsRecords), fmt.Sprint(findings), strings.Join(errorValues, "; ")}); err != nil {
 			return err
 		}
 	}
@@ -156,8 +156,9 @@ func exportFields(values []string) ([]whodis.ProjectionField, error) {
 	return fields, nil
 }
 
-func renderCSV(output *bytes.Buffer, batch whodis.BatchResult, fields []whodis.ProjectionField) error {
+func renderCSV(output *bytes.Buffer, batch whodis.BatchResult, fields []whodis.ProjectionField, comma rune) error {
 	writer := csv.NewWriter(output)
+	writer.Comma = comma
 	headers := []string{"TARGET"}
 	for _, field := range fields {
 		headers = append(headers, strings.ToUpper(string(field)))
@@ -180,12 +181,21 @@ func renderCSV(output *bytes.Buffer, batch whodis.BatchResult, fields []whodis.P
 			errorText = string(batchItem.Error.Kind) + ": " + batchItem.Error.Message
 		}
 		row = append(row, errorText)
-		if err := writer.Write(row); err != nil {
+		if err := writeSpreadsheetRow(writer, row); err != nil {
 			return err
 		}
 	}
 	writer.Flush()
 	return writer.Error()
+}
+
+func writeSpreadsheetRow(writer *csv.Writer, cells []string) error {
+	for index, cell := range cells {
+		if cell != "" && strings.ContainsRune("=+-@\t\r", rune(cell[0])) {
+			cells[index] = "'" + cell
+		}
+	}
+	return writer.Write(cells)
 }
 
 func projectionValues(result whodis.LookupResult, field whodis.ProjectionField) []string {

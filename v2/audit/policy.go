@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"os"
+	"io"
+	"net/netip"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -20,7 +22,7 @@ type EvaluateOptions struct {
 
 // LoadPolicy loads a strict YAML or JSON policy. Unknown fields are rejected.
 func LoadPolicy(path string) (Policy, error) {
-	payload, err := os.ReadFile(path) // #nosec G304 -- the CLI intentionally loads the user-selected policy file.
+	payload, err := readRegularFile(path, 2<<20, true)
 	if err != nil {
 		return Policy{}, err
 	}
@@ -42,6 +44,9 @@ func decodePolicy(payload []byte) (Policy, error) {
 	decoder.KnownFields(true)
 	if err := decoder.Decode(&raw); err != nil {
 		return Policy{}, err
+	}
+	if err := decoder.Decode(new(yaml.Node)); err != io.EOF {
+		return Policy{}, fmt.Errorf("expected exactly one policy document")
 	}
 	policy := Policy{SchemaVersion: raw.SchemaVersion, Name: raw.Name}
 	for _, rule := range raw.Rules {
@@ -98,6 +103,11 @@ func validateRuleConfig(rule Rule) error {
 		allowed["value"], requiredString = true, "value"
 	case "required_dns_record":
 		allowed["type"], allowed["value"], requiredString = true, true, "type"
+		if value, exists := config["value"]; exists {
+			if _, ok := value.(string); !ok {
+				return fmt.Errorf("config.value must be a string")
+			}
+		}
 	case "required_dnssec":
 		allowed["state"], requiredString = true, "state"
 	case "maximum_finding_severity":
@@ -370,10 +380,14 @@ func evaluateRequiredDNSRecord(report whodis.Report, ruleType string, config map
 	case "expected_mx":
 		wantedType = "MX"
 	}
-	wantedValue := strings.ToLower(stringConfig(config, "value"))
+	owner := report.Subject.Canonical
+	if report.Operation == whodis.OperationInspect && report.Subject.RegistrationDomain != "" {
+		owner = report.Subject.RegistrationDomain
+	}
+	wantedValue := stringConfig(config, "value")
 	found := false
 	for _, record := range records {
-		if record.Type == wantedType && (wantedValue == "" || strings.Contains(strings.ToLower(record.Value), wantedValue)) {
+		if dnsNameEqual(record.Name, owner) && strings.EqualFold(record.Type, wantedType) && matchesRecordValue(wantedType, record.Value, wantedValue, ruleType == "expected_mx") {
 			found = true
 			break
 		}
@@ -384,6 +398,40 @@ func evaluateRequiredDNSRecord(report whodis.Report, ruleType string, config map
 	}
 	result.Message = fmt.Sprintf("required %s record found=%t", wantedType, found)
 	return result
+}
+
+func dnsNameEqual(left, right string) bool {
+	return strings.EqualFold(strings.TrimSuffix(strings.TrimSpace(left), "."), strings.TrimSuffix(strings.TrimSpace(right), "."))
+}
+
+func matchesRecordValue(recordType, actual, wanted string, allowMXHost bool) bool {
+	if wanted == "" {
+		return true
+	}
+	switch recordType {
+	case "MX":
+		actualFields, expected := strings.Fields(actual), strings.Fields(wanted)
+		if len(actualFields) != 2 || len(expected) == 0 {
+			return false
+		}
+		preference, err := strconv.ParseUint(actualFields[0], 10, 16)
+		if err != nil || !dnsNameEqual(actualFields[1], expected[len(expected)-1]) {
+			return false
+		}
+		if len(expected) == 1 {
+			return allowMXHost
+		}
+		expectedPreference, err := strconv.ParseUint(expected[0], 10, 16)
+		return len(expected) == 2 && err == nil && preference == expectedPreference
+	case "NS", "CNAME", "PTR", "DNAME":
+		return dnsNameEqual(actual, wanted)
+	case "A", "AAAA":
+		left, leftErr := netip.ParseAddr(strings.TrimSpace(actual))
+		right, rightErr := netip.ParseAddr(wanted)
+		return leftErr == nil && rightErr == nil && left == right
+	default:
+		return strings.TrimSpace(actual) == wanted
+	}
 }
 
 func evaluateMinimumTLSDays(report whodis.Report, config map[string]any, result RuleResult) RuleResult {
@@ -407,7 +455,7 @@ func evaluateMaximumFindingSeverity(report whodis.Report, config map[string]any,
 	if report.Diagnosis == nil && len(report.Findings) == 0 {
 		return result
 	}
-	maximum := severityRank(whodis.Severity(stringConfig(config, "severity")))
+	maximum := severityRank(whodis.Severity(strings.ToLower(stringConfig(config, "severity"))))
 	result.Status = CheckPass
 	result.Message = "diagnostic findings are within the severity limit"
 	for _, finding := range reportFindings(report) {

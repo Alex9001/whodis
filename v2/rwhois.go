@@ -51,18 +51,21 @@ func (a rwhoisAdapter) Lookup(ctx context.Context, target Target, route RouteDec
 			return Object{}, sources, rwhoisStatusError(response)
 		}
 		candidates := response.referralCandidates(target)
-		if len(candidates) == 0 {
-			return normalizeRWHOIS(target, response), sources, nil
-		}
-		if len(response.Records) > 0 && strings.Contains(strings.ToLower(candidates[0]), "auth-area=.") {
+		if len(candidates) == 0 || (len(response.Records) > 0 && strings.HasSuffix(strings.ToLower(candidates[0]), "/auth-area=.")) {
+			if chooseRWHOISRecord(target, response.Records) == nil {
+				return Object{}, sources, lookupError(ErrorProtocol, "RWhois returned no matching registration object", nil)
+			}
 			return normalizeRWHOIS(target, response), sources, nil
 		}
 		endpoint, mirrors = candidates[0], append(candidates[1:], mirrors...)
 	}
-	return normalizeRWHOIS(target, response), sources, nil
+	return Object{}, sources, lookupError(ErrorProtocol, "RWhois referral limit reached", nil)
 }
 
 func (a rwhoisAdapter) query(ctx context.Context, endpoint, query string, automatic bool) (rwhoisResponse, error) {
+	if err := validateProtocolLine(query); err != nil {
+		return rwhoisResponse{}, err
+	}
 	address, err := rwhoisAddress(endpoint)
 	if err != nil {
 		return rwhoisResponse{}, err
@@ -85,6 +88,9 @@ func (a rwhoisAdapter) query(ctx context.Context, endpoint, query string, automa
 }
 
 func (a rwhoisAdapter) queryConnection(ctx context.Context, connection net.Conn, query string) (rwhoisResponse, error) {
+	if err := validateProtocolLine(query); err != nil {
+		return rwhoisResponse{}, err
+	}
 	deadline := time.Now().Add(a.client.timeout)
 	if contextDeadline, ok := ctx.Deadline(); ok && contextDeadline.Before(deadline) {
 		deadline = contextDeadline
@@ -135,7 +141,7 @@ func (a rwhoisAdapter) queryConnection(ctx context.Context, connection net.Conn,
 			return rwhoisResponse{}, lookupError(ErrorProtocol, "RWhois response exceeded 8 MiB", nil)
 		}
 		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(strings.ToLower(trimmed), "%ok") || strings.HasPrefix(strings.ToLower(trimmed), "%error") {
+		if strings.EqualFold(trimmed, "%ok") || strings.HasPrefix(strings.ToLower(trimmed), "%error") {
 			response := parseRWHOIS(raw.String())
 			return response, nil
 		}
@@ -189,6 +195,9 @@ func parseRWHOIS(raw string) rwhoisResponse {
 	var current *rwhoisRecord
 	flush := func() {
 		if current != nil && len(current.Fields) > 0 {
+			for k, v := range current.Fields {
+				current.Fields[k] = distinctFields(v)
+			}
 			response.Records = append(response.Records, *current)
 		}
 		current = nil
@@ -210,8 +219,11 @@ func parseRWHOIS(raw string) rwhoisResponse {
 		}
 		if strings.HasPrefix(lower, "%error") {
 			fields := strings.Fields(line)
-			if len(fields) > 1 {
-				response.ErrorCode, _ = strconv.Atoi(fields[1])
+			response.ErrorCode = -1
+			if len(fields) > 1 && strings.EqualFold(fields[0], "%error") && len(fields[1]) == 3 {
+				if code, err := strconv.ParseUint(fields[1], 10, 10); err == nil && code >= 100 {
+					response.ErrorCode = int(code)
+				}
 			}
 			if len(fields) > 2 {
 				response.ErrorText = strings.Join(fields[2:], " ")
@@ -235,7 +247,7 @@ func parseRWHOIS(raw string) rwhoisResponse {
 			flush()
 			current = &rwhoisRecord{Class: class, Fields: map[string][]string{}}
 		}
-		current.Fields[attribute] = appendUnique(current.Fields[attribute], value)
+		current.Fields[attribute] = append(current.Fields[attribute], value)
 	}
 	flush()
 	return response
@@ -329,9 +341,12 @@ func normalizeRWHOIS(target Target, response rwhoisResponse) Object {
 		for key, values := range record.Fields {
 			extra := record.Class + "." + key
 			for _, value := range values {
-				object.Extras[extra] = appendUnique(object.Extras[extra], value)
+				object.Extras[extra] = append(object.Extras[extra], value)
 			}
 		}
+	}
+	for k, v := range object.Extras {
+		object.Extras[k] = distinctFields(v)
 	}
 	selected := chooseRWHOISRecord(target, response.Records)
 	if selected == nil {
@@ -374,8 +389,8 @@ func normalizeRWHOIS(target Target, response rwhoisResponse) Object {
 
 func chooseRWHOISRecord(target Target, records []rwhoisRecord) *rwhoisRecord {
 	if target.Kind == KindIP {
-		address, err := netip.ParseAddr(strings.Split(target.Canonical, "/")[0])
-		if err != nil {
+		address, last, ok := targetAddressRange(target.Canonical)
+		if !ok {
 			return nil
 		}
 		bestBits := -1
@@ -387,14 +402,12 @@ func chooseRWHOISRecord(target Target, records []rwhoisRecord) *rwhoisRecord {
 			}
 			for _, network := range allRWHOIS(*record, "ipnetwork", "ipnetworkblock", "classipnetwork", "classipnetworkblock", "cidr") {
 				prefix, err := netip.ParsePrefix(network)
-				if err == nil && prefix.Contains(address) && prefix.Bits() > bestBits {
+				if err == nil && prefix.Contains(address) && prefix.Contains(last) && prefix.Bits() > bestBits {
 					best, bestBits = record, prefix.Bits()
 				}
 			}
 		}
-		if best != nil {
-			return best
-		}
+		return best
 	}
 	classes := map[Kind][]string{
 		KindDomain: {"domain"},
@@ -486,10 +499,10 @@ func allRWHOIS(record rwhoisRecord, keys ...string) []string {
 	var values []string
 	for _, key := range keys {
 		for _, value := range record.Fields[rwhoisKey(key)] {
-			values = appendUnique(values, value)
+			values = append(values, value)
 		}
 	}
-	return values
+	return distinctFields(values)
 }
 
 func rwhoisKey(value string) string {

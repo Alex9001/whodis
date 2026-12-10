@@ -17,8 +17,9 @@ class ElfAuditTest(unittest.TestCase):
         self.root = Path(self.temp.name) / 'AppDir'
         self.root.mkdir()
         self.report = Path(self.temp.name) / 'elf-audit.json'
+        (self.root / "bin").mkdir()
         for number in range(11):
-            (self.root / str(number)).write_bytes(b'\x7fELFfixture')
+            (self.root / 'bin' / str(number)).write_bytes(b'\x7fELFfixture')
         self.dynamic = ('Dynamic section at offset 0x10\n'
                         ' (NEEDED) Shared library: [libc.so.6]\n'
                         ' (RUNPATH) Library runpath: [$ORIGIN/../lib]')
@@ -28,6 +29,7 @@ class ElfAuditTest(unittest.TestCase):
         self.libraries = 'libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x0)'
 
     def command_output(self, *args, **kwargs):
+        self.assertEqual(kwargs["env"]["LC_ALL"], "C")
         return {'readelf': self.dynamic, 'objdump': self.symbols, 'ldd': self.libraries}[args[0]]
 
     def audit(self):
@@ -66,6 +68,12 @@ class ElfAuditTest(unittest.TestCase):
             with self.subTest(path=runtime_path), self.assertRaisesRegex(ValueError, 'runtime path'):
                 self.audit()
 
+    def test_origin_traversal_rejected(self):
+        for origin in ('$ORIGIN', '${ORIGIN}'):
+            self.dynamic = f' (RUNPATH) Library runpath: [{origin}/../../external]'
+            with self.subTest(origin=origin), self.assertRaisesRegex(ValueError, 'escapes AppDir'):
+                self.audit()
+
     def test_braced_origin_rpath_supported(self):
         self.dynamic = 'Dynamic section at offset 0x10\n (RPATH) Library rpath: [${ORIGIN}/../lib]'
         self.assertEqual(self.audit(), 11)
@@ -91,7 +99,7 @@ class ElfAuditTest(unittest.TestCase):
 
     def test_implausibly_small_bundle_rejected(self):
         for number in range(1, 11):
-            (self.root / str(number)).unlink()
+            (self.root / 'bin' / str(number)).unlink()
         with self.assertRaisesRegex(ValueError, 'Unexpectedly few'):
             self.audit()
 

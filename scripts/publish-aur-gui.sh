@@ -20,7 +20,7 @@ printf '%s\n' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || {
 [ -f "$checksums_file" ] || { echo "publish-aur-gui: checksums file not found: $checksums_file" >&2; exit 2; }
 
 source_asset="whodis_${version}_source.tar.gz"
-source_sha256=$(awk -v name="$source_asset" '$2 == name { print $1; exit }' "$checksums_file")
+source_sha256=$(awk -v name="$source_asset" '$2 == name || $2 == "*" name { count++; digest = tolower($1) } END { if (count == 1) print digest }' "$checksums_file")
 printf '%s\n' "$source_sha256" | grep -Eq '^[0-9A-Fa-f]{64}$' || {
     echo "publish-aur-gui: checksum not found for $source_asset" >&2
     exit 1
@@ -50,11 +50,13 @@ temporary_dir=$(mktemp -d "${TMPDIR:-/tmp}/whodis-gui-aur-publish.XXXXXX")
 cleanup() { rm -rf -- "$temporary_dir"; }
 trap cleanup EXIT HUP INT TERM
 
+temporary_dir=$(CDPATH= cd -- "$temporary_dir" && pwd -P)
 key_file="$temporary_dir/aur_key"
 umask 077
 printf '%s\n' "$AUR_KEY" > "$key_file"
 chmod 600 "$key_file"
-export GIT_SSH_COMMAND="ssh -i $key_file -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -F /dev/null"
+export WHODIS_AUR_IDENTITY="$key_file"
+export GIT_SSH_COMMAND='ssh -i "$WHODIS_AUR_IDENTITY" -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -F /dev/null'
 aur_checkout="$temporary_dir/aur"
 git clone "$aur_git_url" "$aur_checkout"
 "$script_dir/render-aur-gui.sh" "$version" "$source_sha256" "$aur_checkout"

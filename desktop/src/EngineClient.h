@@ -5,6 +5,7 @@
 #include <QJsonObject>
 #include <QObject>
 #include <QProcess>
+#include <QTimer>
 
 class EngineClient final : public QObject
 {
@@ -34,12 +35,14 @@ private slots:
 private:
     QString locateEngine() const;
     void processLine(const QByteArray &line);
-    void sendObject(const QJsonObject &message);
+    void stopEngine(const QString &message);
 
     QProcess m_process;
+    QTimer m_helloTimer;
     QByteArray m_outputBuffer;
     QHash<QString, QString> m_methods;
     quint64 m_nextId = 0;
     bool m_ready = false;
     bool m_restarted = false;
+    bool m_stopping = false;
 };

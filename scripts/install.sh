@@ -48,6 +48,11 @@ while [ "$#" -gt 0 ]; do
             REPOSITORY=$2
             shift 2
             ;;
+        --)
+            shift
+            [ "$#" -eq 0 ] || { echo "whodis installer: unexpected positional argument" >&2; exit 2; }
+            break
+            ;;
         -h|--help)
             usage
             exit 0
@@ -107,7 +112,12 @@ if [ -z "$BASE_URL" ]; then
 fi
 BASE_URL=${BASE_URL%/}
 
-tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/whodis-install.XXXXXX")
+temp_parent=${TMPDIR:-/tmp}
+case "$temp_parent" in
+    /*) ;;
+    *) temp_parent=$PWD/$temp_parent ;;
+esac
+tmp_dir=$(mktemp -d "$temp_parent/whodis-install.XXXXXX")
 cleanup() {
     rm -rf -- "$tmp_dir"
 }
@@ -121,12 +131,12 @@ download() {
         https://*)
             curl --fail --location --silent --show-error \
                 --retry 3 --retry-delay 1 --proto '=https' --tlsv1.2 \
-                --output "$output" "$url"
+                --output "$output" -- "$url"
             ;;
         *)
             # Non-HTTPS URLs are accepted only through an explicit base URL.
             curl --fail --location --silent --show-error \
-                --retry 3 --retry-delay 1 --output "$output" "$url"
+                --retry 3 --retry-delay 1 --output "$output" -- "$url"
             ;;
     esac
 }
@@ -140,10 +150,11 @@ expected_checksum=$(awk -v name="$asset" '
         file = $2
         sub(/^\*/, "", file)
         if (file == name) {
-            print $1
-            exit
+            count++
+            digest = $1
         }
     }
+    END { if (count == 1) print digest }
 ' "$tmp_dir/checksums.txt")
 
 case "$expected_checksum" in
@@ -183,13 +194,18 @@ if [ ! -f "$extract_dir/whodis" ]; then
     exit 1
 fi
 
-if install -d "$INSTALL_DIR" 2>/dev/null && [ -w "$INSTALL_DIR" ]; then
-    install -m 0755 "$extract_dir/whodis" "$INSTALL_DIR/whodis"
+if [ -d "$INSTALL_DIR/whodis" ]; then
+    echo "whodis installer: executable destination is a directory: $INSTALL_DIR/whodis" >&2
+    exit 1
+fi
+
+if install -d -- "$INSTALL_DIR" 2>/dev/null && [ -w "$INSTALL_DIR" ]; then
+    install -m 0755 -- "$extract_dir/whodis" "$INSTALL_DIR/whodis"
 else
     require_command sudo
     echo "Installing to ${INSTALL_DIR} requires administrator privileges."
-    sudo install -d "$INSTALL_DIR"
-    sudo install -m 0755 "$extract_dir/whodis" "$INSTALL_DIR/whodis"
+    sudo install -d -- "$INSTALL_DIR"
+    sudo install -m 0755 -- "$extract_dir/whodis" "$INSTALL_DIR/whodis"
 fi
 
 echo "Installed whodis to ${INSTALL_DIR}/whodis"

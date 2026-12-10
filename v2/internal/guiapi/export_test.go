@@ -68,3 +68,32 @@ func TestRenderReportExportCSVFlattensSchemaV4(t *testing.T) {
 		t.Fatalf("CSV rows = %#v", rows)
 	}
 }
+
+func TestSpreadsheetTextCells(t *testing.T) {
+	for _, format := range []string{"csv", "tsv"} {
+		for _, value := range []string{"=text", "+text", "-text", "@text", "\ttext", "\rtext"} {
+			batch := whodis.BatchReport{Reports: []whodis.Report{{Subject: whodis.Subject{Canonical: value}, Registration: &whodis.RegistrationResult{Object: whodis.Object{Registrar: value}}}}}
+			report, err := renderReportExport(batch, exportParams{Format: format})
+			if err != nil {
+				t.Fatal(err)
+			}
+			legacy, err := renderExport(whodis.BatchResult{Items: []whodis.BatchItem{{Input: value}}}, exportParams{Format: format})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i, rendered := range []exportResult{report, legacy} {
+				reader := csv.NewReader(strings.NewReader(rendered.Content))
+				if format == "tsv" {
+					reader.Comma = '\t'
+				}
+				rows, err := reader.ReadAll()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if rows[1][0] != "'"+value || (i == 0 && (rows[1][3] != "'"+value || rows[1][4] != "0" || rows[1][6] != "")) {
+					t.Fatalf("%s rows %#v", format, rows)
+				}
+			}
+		}
+	}
+}

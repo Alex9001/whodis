@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -35,6 +36,9 @@ func (a rdapAdapter) Lookup(ctx context.Context, target Target, route RouteDecis
 	if err != nil {
 		return Object{}, nil, err
 	}
+	if !matchesRDAPTarget(target, record) {
+		return Object{}, nil, lookupError(ErrorProtocol, "RDAP object does not match requested target", nil)
+	}
 	object := normalizeRDAP(target.Kind, record)
 	sources := []Source{source}
 
@@ -42,19 +46,105 @@ func (a rdapAdapter) Lookup(ctx context.Context, target Target, route RouteDecis
 	// related link. Follow one same-object RDAP link so public registrar data is
 	// not silently lost, while preventing unbounded remote traversal.
 	for _, link := range record.Links {
-		if !strings.EqualFold(link.Rel, "related") || link.Href == "" || !strings.HasPrefix(link.Href, "http") {
+		if !strings.EqualFold(link.Rel, "related") || !relatedRDAPResource(link.Href, target) {
 			continue
 		}
-		if !strings.Contains(link.Href, "/"+string(target.Kind)+"/") && !(target.Kind == KindASN && strings.Contains(link.Href, "/autnum/")) {
-			continue
-		}
-		if follow, followSource, followErr := a.fetch(ctx, link.Href, true); followErr == nil {
+		if follow, followSource, followErr := a.fetch(ctx, link.Href, true); followErr == nil && sameRDAPObject(target, record, follow) {
 			object = mergeObjects(object, normalizeRDAP(target.Kind, follow))
 			sources = append(sources, followSource)
 		}
 		break
 	}
 	return object, sources, nil
+}
+
+func relatedRDAPResource(href string, target Target) bool {
+	u, err := url.Parse(href)
+	if err != nil || u.User != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") {
+		return false
+	}
+	segments := strings.Split(strings.TrimSuffix(u.EscapedPath(), "/"), "/")
+	kind, _, _ := strings.Cut(rdapResource(target), "/")
+	n := len(segments)
+	if n >= 3 && segments[n-2] == kind {
+		id, err := url.PathUnescape(segments[n-1])
+		return err == nil && strings.EqualFold(id, target.Canonical)
+	}
+	// CIDR queries also use /ip/address/prefix-length.
+	return target.Kind == KindIP && n >= 4 && segments[n-3] == kind && segments[n-2]+"/"+segments[n-1] == target.Canonical
+}
+
+func sameRDAPObject(target Target, primary, related rdapRecord) bool {
+	if !matchesRDAPTarget(target, related) {
+		return false
+	}
+	switch target.Kind {
+	case KindIP:
+		start, _ := netip.ParseAddr(primary.StartAddress)
+		end, _ := netip.ParseAddr(primary.EndAddress)
+		otherStart, _ := netip.ParseAddr(related.StartAddress)
+		otherEnd, _ := netip.ParseAddr(related.EndAddress)
+		return start == otherStart && end == otherEnd
+	case KindASN:
+		start, end, ok := primary.autnumRange()
+		relatedStart, relatedEnd, _ := related.autnumRange()
+		return ok && start == relatedStart && end == relatedEnd
+	default:
+		return true
+	}
+}
+
+func (r rdapRecord) autnumRange() (start, end uint64, ok bool) {
+	if r.StartAutnum == nil {
+		return 0, 0, false
+	}
+	if r.EndAutnum == nil {
+		return *r.StartAutnum, *r.StartAutnum, true
+	}
+	return *r.StartAutnum, *r.EndAutnum, true
+}
+
+func matchesRDAPTarget(target Target, r rdapRecord) bool {
+	switch target.Kind {
+	case KindDomain:
+		if r.ObjectClassName != "domain" {
+			return false
+		}
+		name, err := ParseDNSName(firstNonEmpty(r.LDHName, r.UnicodeName, r.Name))
+		return err == nil && strings.EqualFold(name, target.Canonical)
+	case KindASN:
+		n, err := strconv.ParseUint(target.Canonical, 10, 32)
+		start, end, ok := r.autnumRange()
+		return err == nil && r.ObjectClassName == "autnum" && ok && start <= n && n <= end
+	case KindIP:
+		first, last, ok := targetAddressRange(target.Canonical)
+		start, e1 := netip.ParseAddr(r.StartAddress)
+		end, e2 := netip.ParseAddr(r.EndAddress)
+		if !ok || r.ObjectClassName != "ip network" || e1 != nil || e2 != nil || start.Zone() != "" || end.Zone() != "" {
+			return false
+		}
+		return start.BitLen() == first.BitLen() && end.BitLen() == last.BitLen() && first.Compare(start) >= 0 && last.Compare(end) <= 0
+	}
+	return false
+}
+
+// targetAddressRange returns both endpoints so a narrower assignment cannot
+// supply registration data for an entire requested prefix.
+func targetAddressRange(value string) (netip.Addr, netip.Addr, bool) {
+	if addr, err := netip.ParseAddr(value); err == nil {
+		return addr, addr, addr.Zone() == ""
+	}
+	prefix, err := netip.ParsePrefix(value)
+	if err != nil {
+		return netip.Addr{}, netip.Addr{}, false
+	}
+	first := prefix.Masked().Addr()
+	bits := first.AsSlice()
+	for i := prefix.Bits(); i < first.BitLen(); i++ {
+		bits[i/8] |= 1 << (7 - i%8)
+	}
+	last, _ := netip.AddrFromSlice(bits)
+	return first, last, true
 }
 
 func rdapResource(target Target) string {
@@ -128,10 +218,6 @@ func (a rdapAdapter) fetchOnce(ctx context.Context, endpoint string, automatic b
 		return rdapRecord{}, Source{}, lookupError(ErrorUnavailable, "RDAP service is unavailable", err)
 	}
 	defer response.Body.Close()
-	raw, err := readLimitedBody(response.Body, 8<<20)
-	if err != nil {
-		return rdapRecord{}, Source{}, lookupError(ErrorUnavailable, "could not read RDAP response", err)
-	}
 	switch response.StatusCode {
 	case http.StatusNotFound:
 		return rdapRecord{}, Source{}, lookupError(ErrorNotFound, "registration object was not found by RDAP authority", nil)
@@ -147,6 +233,10 @@ func (a rdapAdapter) fetchOnce(ctx context.Context, endpoint string, automatic b
 			return rdapRecord{}, Source{}, lookupError(ErrorUnavailable, "RDAP service returned "+response.Status, nil)
 		}
 		return rdapRecord{}, Source{}, lookupError(ErrorProtocol, "RDAP service returned "+response.Status, nil)
+	}
+	raw, err := readLimitedBody(response.Body, 8<<20)
+	if err != nil {
+		return rdapRecord{}, Source{}, lookupError(ErrorUnavailable, "could not read RDAP response", err)
 	}
 	var record rdapRecord
 	if err := json.Unmarshal(raw, &record); err != nil || record.ObjectClassName == "" {
@@ -269,7 +359,7 @@ func rdapPort43(sources []Source) string {
 
 func normalizeRDAP(kind Kind, record rdapRecord) Object {
 	object := Object{
-		Kind: kind, Handle: record.Handle, Status: append([]string(nil), record.Status...), Country: record.Country,
+		Kind: kind, Handle: record.Handle, Status: distinctFields(record.Status), Country: record.Country,
 		NetworkType: record.Type, Extras: map[string][]string{},
 	}
 	if kind == KindDomain {
@@ -314,11 +404,13 @@ func normalizeRDAP(kind Kind, record rdapRecord) Object {
 	}
 	for _, ns := range record.Nameservers {
 		if ns.LDHName != "" {
-			object.Nameservers = appendUnique(object.Nameservers, ns.LDHName)
+			object.Nameservers = append(object.Nameservers, ns.LDHName)
 		} else if ns.UnicodeName != "" {
-			object.Nameservers = appendUnique(object.Nameservers, ns.UnicodeName)
+			object.Nameservers = append(object.Nameservers, ns.UnicodeName)
 		}
 	}
+	object.Nameservers = distinctFields(object.Nameservers)
+	object.CIDR = distinctFields(object.CIDR)
 	for _, entity := range record.Entities {
 		normalized := normalizeEntity(entity)
 		object.Entities = append(object.Entities, normalized)
@@ -446,19 +538,28 @@ func mergeObjects(base, supplement Object) Object {
 	if base.ASNType == "" {
 		base.ASNType = supplement.ASNType
 	}
-	for _, status := range supplement.Status {
-		base.Status = appendUnique(base.Status, status)
-	}
-	for _, name := range supplement.Nameservers {
-		base.Nameservers = appendUnique(base.Nameservers, name)
-	}
-	for _, cidr := range supplement.CIDR {
-		base.CIDR = appendUnique(base.CIDR, cidr)
-	}
+	base.Status = distinctFields(append(base.Status, supplement.Status...))
+	base.Nameservers = distinctFields(append(base.Nameservers, supplement.Nameservers...))
+	base.CIDR = distinctFields(append(base.CIDR, supplement.CIDR...))
 	base.Events = append(base.Events, supplement.Events...)
 	base.Entities = append(base.Entities, supplement.Entities...)
 	base.Notices = append(base.Notices, supplement.Notices...)
 	return base
+}
+
+// distinctFields preserves the first spelling and order of repeated fields.
+func distinctFields(values []string) []string {
+	seen := make(map[string]struct{}, len(values))
+	var out []string
+	for _, value := range values {
+		key := strings.ToLower(value)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, value)
+	}
+	return out
 }
 
 func appendUnique(items []string, value string) []string {

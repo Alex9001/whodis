@@ -1,6 +1,7 @@
 #include "AdvancedDialog.h"
 #include "HelpDialog.h"
 #include "BatchWindow.h"
+#include "EngineClient.h"
 #include "ExternalLinks.h"
 #include "MainWindow.h"
 #include "ResultWidget.h"
@@ -9,25 +10,163 @@
 #include <QAbstractItemView>
 #include <QApplication>
 #include <QClipboard>
+#include <QComboBox>
+#include <QDir>
+#include <QFile>
+#include <QFileDialog>
 #include <QJsonArray>
+#include <QJsonDocument>
 #include <QJsonObject>
 #include <QItemSelection>
 #include <QItemSelectionModel>
 #include <QKeySequence>
 #include <QLabel>
+#include <QLineEdit>
 #include <QMenu>
+#include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QHeaderView>
 #include <QPushButton>
 #include <QPointer>
 #include <QProcessEnvironment>
+#include <QScopeGuard>
 #include <QSettings>
+#include <QStatusBar>
 #include <QTableWidget>
 #include <QTabWidget>
 #include <QTextBrowser>
+#include <QTemporaryDir>
 #include <QTimer>
 #include <QTreeWidget>
 #include <QtTest>
+
+#include <iostream>
+
+namespace {
+class TestEngine
+{
+public:
+    explicit TestEngine(const QByteArray &mode = "echo")
+        : m_previousEngine(qgetenv("WHODIS_GUI_ENGINE"))
+    {
+        const QString path = QDir::current().relativeFilePath(QCoreApplication::applicationFilePath());
+        qputenv("WHODIS_GUI_ENGINE", QFile::encodeName(path));
+        qputenv("WHODIS_TEST_ENGINE_MODE", mode);
+    }
+
+    ~TestEngine()
+    {
+        if (m_previousEngine.isNull())
+            qunsetenv("WHODIS_GUI_ENGINE");
+        else
+            qputenv("WHODIS_GUI_ENGINE", m_previousEngine);
+        qunsetenv("WHODIS_TEST_ENGINE_MODE");
+    }
+
+private:
+    QByteArray m_previousEngine;
+};
+
+int runTestEngine(const QByteArray &mode)
+{
+    std::string line;
+    while (std::getline(std::cin, line)) {
+        const QJsonObject request = QJsonDocument::fromJson(QByteArray::fromStdString(line)).object();
+        const QJsonValue method = request.value(QStringLiteral("method"));
+        QJsonObject reply{{QStringLiteral("jsonrpc"), QStringLiteral("2.0")}};
+        if (method == QStringLiteral("hello")) {
+            if (mode == "silent")
+                continue;
+            reply.insert(QStringLiteral("id"), request.value(QStringLiteral("id")));
+            reply.insert(QStringLiteral("result"), QJsonObject{{QStringLiteral("protocol_version"), 5}});
+        } else if (method == QStringLiteral("invalid")) {
+            if (mode == "oversized") {
+                const QByteArray chunk(64 * 1024, 'x');
+                for (int i = 0; i <= 1024; ++i)
+                    std::cout.write(chunk.constData(), chunk.size());
+                std::cout.flush();
+            } else {
+                std::cout << "{invalid json}\n" << std::flush;
+            }
+            continue;
+        } else {
+            reply.insert(QStringLiteral("method"), QStringLiteral("progress"));
+            reply.insert(QStringLiteral("params"), request);
+        }
+        std::cout << QJsonDocument(reply).toJson(QJsonDocument::Compact).constData() << '\n' << std::flush;
+    }
+    return 0;
+}
+
+QString requestId(const QSignalSpy &requests, qsizetype index)
+{
+    return requests.at(index).at(0).toJsonObject().value(QStringLiteral("id")).toString();
+}
+
+QJsonObject requestParams(const QSignalSpy &requests, qsizetype index)
+{
+    return requests.at(index).at(0).toJsonObject().value(QStringLiteral("params")).toObject();
+}
+
+QJsonObject parsedTarget(const QString &input, const QString &kind)
+{
+    return {{QStringLiteral("input"), input}, {QStringLiteral("normalized"), input},
+            {QStringLiteral("subject"), QJsonObject{{QStringLiteral("kind"), kind}}}};
+}
+
+QJsonObject batchItem(const QString &input, const QString &error = {})
+{
+    QJsonObject report{{QStringLiteral("target"), input}};
+    if (!error.isEmpty())
+        report.insert(QStringLiteral("errors"), QJsonArray{QJsonObject{{QStringLiteral("message"), error}}});
+    return {{QStringLiteral("input"), input}, {QStringLiteral("report"), report}};
+}
+
+void finishRun(EngineClient *engine, const QString &id, const QJsonArray &items, const QString &token)
+{
+    emit engine->responseReceived(id, QStringLiteral("run"),
+                                  QJsonObject{{QStringLiteral("token"), token}, {QStringLiteral("items"), items}});
+}
+
+void selectExportPath(QWidget *window, const char *slot, const QString &path)
+{
+    const bool disabled = QCoreApplication::testAttribute(Qt::AA_DontUseNativeDialogs);
+    QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
+    const auto restore = qScopeGuard([disabled] {
+        QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs, disabled);
+    });
+    QTimer::singleShot(0, window, [window, path] {
+        auto *dialog = window->findChild<QFileDialog *>();
+        QVERIFY(dialog);
+        dialog->selectFile(path);
+        QVERIFY(QMetaObject::invokeMethod(dialog, "accept", Qt::DirectConnection));
+    });
+    QVERIFY(QMetaObject::invokeMethod(window, slot, Qt::DirectConnection));
+}
+
+void completeExportsOutOfOrder(QWidget *window, const char *slot, EngineClient *engine)
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString firstPath = dir.filePath(QStringLiteral("first.json"));
+    const QString secondPath = dir.filePath(QStringLiteral("second.json"));
+    QSignalSpy requests(engine, &EngineClient::progressReceived);
+    selectExportPath(window, slot, firstPath);
+    selectExportPath(window, slot, secondPath);
+    QTRY_COMPARE(requests.size(), 2);
+
+    emit engine->responseReceived(requestId(requests, 1), QStringLiteral("export"),
+                                  QJsonObject{{QStringLiteral("content"), QStringLiteral("second")}});
+    emit engine->responseReceived(requestId(requests, 0), QStringLiteral("export"),
+                                  QJsonObject{{QStringLiteral("content"), QStringLiteral("first")}});
+    QFile first(firstPath);
+    QFile second(secondPath);
+    QVERIFY(first.open(QIODevice::ReadOnly));
+    QVERIFY(second.open(QIODevice::ReadOnly));
+    QCOMPARE(first.readAll(), QByteArray("first"));
+    QCOMPARE(second.readAll(), QByteArray("second"));
+}
+}
 
 class ResultWidgetTest final : public QObject
 {
@@ -45,6 +184,13 @@ private slots:
     void loadsAndSearchesOfflineHelp();
     void closingBatchLeavesMainWindowAlive();
     void stripsAppImagePathsFromExternalLinkEnvironment();
+    void linkFailureClosesWithItsParent();
+    void mainWindowRejectsStaleValidationAndBusyRelatedLookup();
+    void batchUsesCurrentOptionsAndRefreshesSelectedReport();
+    void batchFailureSettlesQueuedRows();
+    void engineRejectsInvalidFrames_data();
+    void engineRejectsInvalidFrames();
+    void engineHandshakeTimesOut();
 };
 
 void ResultWidgetTest::exposesNativeCopyActions()
@@ -97,7 +243,7 @@ void ResultWidgetTest::exposesNativeCopyActions()
     });
     QApplication::clipboard()->clear();
     emit dns->customContextMenuRequested(dns->visualRect(dns->model()->index(0, 3)).center());
-    QVERIFY(contextCopyFound);
+    QTRY_VERIFY(contextCopyFound);
     QCOMPARE(QApplication::clipboard()->text(), QStringLiteral("192.0.2.1"));
 }
 
@@ -142,6 +288,11 @@ void ResultWidgetTest::loadsAndSearchesOfflineHelp()
     const QTextBrowser *content = dialog.findChild<QTextBrowser *>(QStringLiteral("helpContent"));
     QVERIFY(content);
     QVERIFY(content->toPlainText().contains(QStringLiteral("no account system"), Qt::CaseInsensitive));
+    dialog.setSearchText(QStringLiteral("no matching help topic 12345"));
+    QVERIFY(content->toPlainText().contains(QStringLiteral("No help topics match")));
+    dialog.setSearchText({});
+    QCOMPARE(dialog.currentTitle(), QStringLiteral("Privacy and network safety"));
+    QVERIFY(content->toPlainText().contains(QStringLiteral("no account system"), Qt::CaseInsensitive));
 }
 
 void ResultWidgetTest::closingBatchLeavesMainWindowAlive()
@@ -157,6 +308,198 @@ void ResultWidgetTest::closingBatchLeavesMainWindowAlive()
     QCoreApplication::processEvents();
     QVERIFY(batch.isNull());
     QVERIFY(window.isVisible());
+}
+
+void ResultWidgetTest::linkFailureClosesWithItsParent()
+{
+    auto *parent = new QWidget;
+    QVERIFY(!ExternalLinks::open(QUrl(QStringLiteral("http://example.com")), parent));
+    QPointer<QMessageBox> warning = parent->findChild<QMessageBox *>();
+    QVERIFY(warning);
+    QCOMPARE(warning->textFormat(), Qt::PlainText);
+    delete parent;
+    QVERIFY(warning.isNull());
+}
+
+void ResultWidgetTest::mainWindowRejectsStaleValidationAndBusyRelatedLookup()
+{
+    const TestEngine fixture;
+    MainWindow window;
+    window.show();
+    auto *engine = window.findChild<EngineClient *>();
+    auto *target = window.centralWidget()->findChild<QLineEdit *>();
+    auto *result = window.findChild<ResultWidget *>();
+    QVERIFY(engine && target && result);
+    QSignalSpy requests(engine, &EngineClient::progressReceived);
+    QTRY_VERIFY(engine->isReady());
+
+    const QString first = QStringLiteral("first.example");
+    const QString dnsName = QStringLiteral("_service.example.com");
+    const QString domain = QStringLiteral("example.com");
+    const QString registrable = QStringLiteral("registrable_domain");
+    target->setText(first);
+    QTRY_COMPARE(requests.size(), 1);
+    target->clear();
+    emit engine->responseReceived(requestId(requests, 0), QStringLiteral("parse"), parsedTarget(first, registrable));
+    QVERIFY(target->toolTip().isEmpty());
+    QTest::keyClick(target, Qt::Key_Return);
+    QVERIFY(!target->isReadOnly());
+
+    target->setText(dnsName);
+    QTRY_COMPARE(requests.size(), 2);
+    emit engine->responseReceived(requestId(requests, 1), QStringLiteral("parse"),
+                                  parsedTarget(dnsName, QStringLiteral("dns_name")));
+    QTest::keyClick(target, Qt::Key_Return);
+    QVERIFY(!target->isReadOnly());
+
+    target->setText(domain);
+    QTRY_COMPARE(requests.size(), 3);
+    emit engine->responseReceived(requestId(requests, 2), QStringLiteral("parse"), parsedTarget(first, registrable));
+    QTest::keyClick(target, Qt::Key_Return);
+    QVERIFY(!target->isReadOnly());
+
+    target->setText(first);
+    QTRY_COMPARE(requests.size(), 4);
+    emit engine->responseReceived(requestId(requests, 3), QStringLiteral("parse"), parsedTarget(first, registrable));
+    QTest::keyClick(target, Qt::Key_Return);
+    QVERIFY(target->isReadOnly());
+    emit result->investigateRequested(domain);
+    QCOMPARE(target->text(), first);
+    QTRY_COMPARE(requests.size(), 5);
+    QCOMPARE(requestParams(requests, 4).value(QStringLiteral("operation")).toString(), QStringLiteral("registration"));
+
+    finishRun(engine, requestId(requests, 4), QJsonArray{batchItem(first)}, QStringLiteral("result-1"));
+    completeExportsOutOfOrder(&window, "saveCurrent", engine);
+}
+
+void ResultWidgetTest::batchUsesCurrentOptionsAndRefreshesSelectedReport()
+{
+    const TestEngine fixture;
+    MainWindow window;
+    auto *engine = window.findChild<EngineClient *>();
+    auto *advanced = window.findChild<AdvancedDialog *>();
+    QVERIFY(engine && advanced);
+    QTRY_VERIFY(engine->isReady());
+    advanced->setOptions({});
+    QVERIFY(QMetaObject::invokeMethod(&window, "openBatch", Qt::DirectConnection));
+    auto *batch = window.findChild<BatchWindow *>();
+    QVERIFY(batch);
+    auto *targets = batch->findChild<QPlainTextEdit *>(QStringLiteral("batchTargets"));
+    auto *mode = batch->findChild<QComboBox *>();
+    auto *table = batch->findChild<QTableWidget *>(QStringLiteral("batchResultsTable"));
+    auto *result = batch->findChild<ResultWidget *>();
+    QVERIFY(targets && mode && table && result);
+    mode->setCurrentIndex(mode->findData(QStringLiteral("investigate")));
+    const QString failed = QStringLiteral("first.example");
+    const QString empty = QStringLiteral("no-report.example");
+    targets->setPlainText(failed + QLatin1Char('\n') + empty);
+    advanced->setOptions({{QStringLiteral("dns"), QJsonObject{{QStringLiteral("globalping"), true}}},
+                          {QStringLiteral("investigation"), QJsonObject{
+                               {QStringLiteral("enrichments"), QJsonArray{QStringLiteral("otx")}}}}});
+
+    QSignalSpy requests(engine, &EngineClient::progressReceived);
+    QVERIFY(QMetaObject::invokeMethod(batch, "startLookup", Qt::DirectConnection));
+    QTRY_COMPARE(requests.size(), 1);
+    const QJsonObject initial = requestParams(requests, 0);
+    QVERIFY(initial.value(QStringLiteral("dns")).toObject().value(QStringLiteral("globalping")).toBool());
+    QCOMPARE(initial.value(QStringLiteral("investigation")).toObject().value(QStringLiteral("enrichments")).toArray(),
+             QJsonArray{QStringLiteral("otx")});
+    table->selectRow(0);
+    const QJsonObject withoutReport{{QStringLiteral("input"), empty}};
+    finishRun(engine, requestId(requests, 0), {batchItem(failed, QStringLiteral("Try again")), withoutReport},
+              QStringLiteral("result-1"));
+    QCOMPARE(result->currentTarget(), failed);
+    QVERIFY(result->fullResultText().contains(QStringLiteral("Try again")));
+
+    advanced->setOptions({});
+    QVERIFY(QMetaObject::invokeMethod(batch, "retryFailed", Qt::DirectConnection));
+    QTRY_COMPARE(requests.size(), 2);
+    const QJsonObject retry = requestParams(requests, 1);
+    QCOMPARE(retry.value(QStringLiteral("base_token")).toString(), QStringLiteral("result-1"));
+    QVERIFY(!retry.value(QStringLiteral("dns")).toObject().value(QStringLiteral("globalping")).toBool());
+    QVERIFY(retry.value(QStringLiteral("investigation")).toObject().value(QStringLiteral("enrichments")).toArray().isEmpty());
+    finishRun(engine, requestId(requests, 1), {batchItem(failed), withoutReport}, QStringLiteral("result-2"));
+    QCOMPARE(result->currentTarget(), failed);
+    QVERIFY(!result->fullResultText().contains(QStringLiteral("Try again")));
+    const auto emptyRows = table->findItems(empty, Qt::MatchExactly);
+    QCOMPARE(emptyRows.size(), 1);
+    table->selectRow(emptyRows.first()->row());
+    QVERIFY(result->currentTarget().isEmpty());
+    completeExportsOutOfOrder(batch, "exportResults", engine);
+}
+
+void ResultWidgetTest::batchFailureSettlesQueuedRows()
+{
+    const TestEngine fixture;
+    EngineClient engine;
+    engine.start();
+    QTRY_VERIFY(engine.isReady());
+    BatchWindow batch(&engine);
+    auto *targets = batch.findChild<QPlainTextEdit *>(QStringLiteral("batchTargets"));
+    auto *table = batch.findChild<QTableWidget *>(QStringLiteral("batchResultsTable"));
+    QPushButton *retry = nullptr;
+    for (auto *button : batch.findChildren<QPushButton *>()) {
+        if (button->text() == QStringLiteral("Retry Failed"))
+            retry = button;
+    }
+    QVERIFY(targets && table && retry);
+    targets->setPlainText(QStringLiteral("first.example\nsecond.example"));
+    QSignalSpy requests(&engine, &EngineClient::progressReceived);
+    QVERIFY(QMetaObject::invokeMethod(&batch, "startLookup", Qt::DirectConnection));
+    QTRY_COMPARE(requests.size(), 1);
+    const QString message = QStringLiteral("Batch fixture failed");
+    emit engine.requestFailed(requestId(requests, 0), QStringLiteral("run"), message);
+    QCOMPARE(batch.statusBar()->currentMessage(), message);
+    for (int row = 0; row < table->rowCount(); ++row) {
+        QCOMPARE(table->item(row, 1)->text(), QStringLiteral("Failed"));
+        QCOMPARE(table->item(row, 7)->text(), message);
+    }
+    QVERIFY(!retry->isEnabled());
+
+    QVERIFY(QMetaObject::invokeMethod(&batch, "startLookup", Qt::DirectConnection));
+    QTRY_COMPARE(requests.size(), 2);
+    finishRun(&engine, requestId(requests, 1), {batchItem(QStringLiteral("first.example"), message)}, {});
+    QVERIFY(!retry->isEnabled());
+}
+
+void ResultWidgetTest::engineRejectsInvalidFrames_data()
+{
+    QTest::addColumn<QByteArray>("mode");
+    QTest::newRow("malformed JSON") << QByteArray("malformed");
+    QTest::newRow("oversized unterminated frame") << QByteArray("oversized");
+}
+
+void ResultWidgetTest::engineRejectsInvalidFrames()
+{
+    QFETCH(QByteArray, mode);
+    const TestEngine fixture(mode);
+    EngineClient engine;
+    engine.start();
+    QTRY_VERIFY(engine.isReady());
+    QSignalSpy failures(&engine, &EngineClient::requestFailed);
+    QSignalSpy unavailable(&engine, &EngineClient::engineUnavailable);
+    const QString first = engine.request(QStringLiteral("parse"));
+    const QString second = engine.request(QStringLiteral("invalid"));
+    QTRY_COMPARE(failures.size(), 2);
+    QCOMPARE(unavailable.size(), 1);
+    QVERIFY(!engine.isReady());
+    QStringList ids;
+    for (const auto &failure : failures)
+        ids.append(failure.first().toString());
+    QVERIFY(ids.contains(first) && ids.contains(second));
+}
+
+void ResultWidgetTest::engineHandshakeTimesOut()
+{
+    const TestEngine fixture("silent");
+    EngineClient engine;
+    QSignalSpy failures(&engine, &EngineClient::requestFailed);
+    QSignalSpy unavailable(&engine, &EngineClient::engineUnavailable);
+    engine.start();
+    QTRY_COMPARE_WITH_TIMEOUT(unavailable.size(), 1, 20000);
+    QCOMPARE(failures.size(), 1);
+    QCOMPARE(failures.first().at(1).toString(), QStringLiteral("hello"));
+    QVERIFY(!engine.isReady());
 }
 
 void ResultWidgetTest::serializesResearchLinkSelection()
@@ -383,6 +726,8 @@ void ResultWidgetTest::displaysInvestigationStackAndRelatedTabs()
     const QLabel *detailTitle = widget.findChild<QLabel *>(QStringLiteral("stackDetailTitle"));
     const QLabel *detailSummary = widget.findChild<QLabel *>(QStringLiteral("stackDetailSummary"));
     QVERIFY(detailTitle && detailSummary);
+    QCOMPARE(detailTitle->textFormat(), Qt::PlainText);
+    QCOMPARE(detailSummary->textFormat(), Qt::PlainText);
     QVERIFY(detailTitle->textInteractionFlags().testFlag(Qt::TextSelectableByKeyboard));
     QVERIFY(detailSummary->textInteractionFlags().testFlag(Qt::TextSelectableByKeyboard));
     QCOMPARE(detailTitle->contextMenuPolicy(), Qt::CustomContextMenu);
@@ -483,9 +828,24 @@ void ResultWidgetTest::displaysInvestigationStackAndRelatedTabs()
     });
     QApplication::clipboard()->clear();
     emit research->customContextMenuRequested(builtWithRect.center());
+    QTRY_VERIFY(copyLinkFound);
     QVERIFY(openLinkFound);
-    QVERIFY(copyLinkFound);
     QCOMPARE(QApplication::clipboard()->text(), QStringLiteral("https://builtwith.com/example.com"));
+
+    auto *relatedTable = widget.findChild<QTableWidget *>(QStringLiteral("relatedTable"));
+    QVERIFY(relatedTable);
+    tabs->setCurrentWidget(relatedTable);
+    QSignalSpy investigations(&widget, &ResultWidget::investigateRequested);
+    QTimer::singleShot(0, this, [&] {
+        auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+        QVERIFY(menu);
+        relatedTable->item(0, 0)->setText(QStringLiteral("changed.example"));
+        QTest::mouseClick(menu, Qt::LeftButton, Qt::NoModifier,
+                          menu->actionGeometry(menu->actions().first()).center());
+    });
+    emit relatedTable->customContextMenuRequested(relatedTable->visualItemRect(relatedTable->item(0, 0)).center());
+    QTRY_COMPARE(investigations.size(), 1);
+    QCOMPARE(investigations.first().first().toString(), QStringLiteral("neighbor.example"));
 }
 
 void ResultWidgetTest::wrapsAndRemembersAdjustableColumns()
@@ -636,5 +996,23 @@ void ResultWidgetTest::showsResolverAgreementAndRawSource()
     QCOMPARE(widget.currentRawSource(), raw);
 }
 
-QTEST_MAIN(ResultWidgetTest)
+int main(int argc, char **argv)
+{
+    const QByteArray mode = qgetenv("WHODIS_TEST_ENGINE_MODE");
+    if (!mode.isEmpty())
+        return runTestEngine(mode);
+    QApplication app(argc, argv);
+    app.setOrganizationName(QStringLiteral("Cyberbrand"));
+    app.setApplicationName(QStringLiteral("WhodisGuiTests"));
+    QTemporaryDir settingsDir;
+    if (!settingsDir.isValid()) {
+        qCritical() << "Could not create temporary settings directory:" << settingsDir.errorString();
+        return 1;
+    }
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, settingsDir.path());
+    ResultWidgetTest tests;
+    return QTest::qExec(&tests, argc, argv);
+}
+
 #include "ResultWidgetTest.moc"

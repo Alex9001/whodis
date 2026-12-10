@@ -8,6 +8,7 @@ import (
 	"net"
 	"strings"
 	"time"
+	"unicode"
 )
 
 const (
@@ -58,6 +59,9 @@ func (a whoisAdapter) Lookup(ctx context.Context, target Target, route RouteDeci
 }
 
 func (a whoisAdapter) query(ctx context.Context, endpoint, query string, automatic bool) (string, error) {
+	if err := validateProtocolLine(query); err != nil {
+		return "", err
+	}
 	address := endpointWithPort(endpoint)
 	var connection net.Conn
 	var err error
@@ -101,6 +105,13 @@ func (a whoisAdapter) query(ctx context.Context, endpoint, query string, automat
 		return "", lookupError(ErrorProtocol, "WHOIS service returned an empty response", nil)
 	}
 	return string(payload), nil
+}
+
+func validateProtocolLine(query string) error {
+	if strings.IndexFunc(query, unicode.IsControl) >= 0 {
+		return lookupError(ErrorInvalidInput, "control character in registration query", nil)
+	}
+	return nil
 }
 
 func contextLookupError(operation string, err error) error {
@@ -173,6 +184,9 @@ func parseWHOIS(raw string) whoisDocument {
 		key = compactKey(key)
 		document.Fields[key] = append(document.Fields[key], strings.TrimSpace(value))
 	}
+	for key, values := range document.Fields {
+		document.Fields[key] = distinctFields(values)
+	}
 	return document
 }
 
@@ -195,10 +209,10 @@ func allFields(document whoisDocument, keys ...string) []string {
 	var output []string
 	for _, key := range keys {
 		for _, value := range document.Fields[compactKey(key)] {
-			output = appendUnique(output, value)
+			output = append(output, value)
 		}
 	}
-	return output
+	return distinctFields(output)
 }
 
 func whoisReferral(document whoisDocument) string {

@@ -93,9 +93,16 @@ func canonicalRequestScope(request ReplayRequest) (string, error) {
 		return "", err
 	}
 	request.Target = subject.Canonical
-	request.Timeout = strings.TrimSpace(request.Timeout)
+	request.Timeout = ""
+	request.Registration.RefreshBootstrap = false
+	if request.DNS.Recursive != nil && *request.DNS.Recursive {
+		request.DNS.Recursive = nil
+	}
+	if request.DNS.Strategy == "" {
+		request.DNS.Strategy = whodis.ResolverFirst
+	}
 	request.Registration.Server = strings.TrimSpace(request.Registration.Server)
-	request.DNS.Types = normalizedUpperValues(request.DNS.Types)
+	request.DNS.Types = normalizedUpperValues(request.DNS.Types, request.Operation == whodis.OperationDNSTrace)
 	request.DNS.GlobalpingLocations = uniqueSorted(request.DNS.GlobalpingLocations)
 	request.DNS.Resolvers = append([]string(nil), request.DNS.Resolvers...)
 	for index := range request.DNS.Resolvers {
@@ -111,12 +118,15 @@ func canonicalRequestScope(request ReplayRequest) (string, error) {
 	return string(encoded), nil
 }
 
-func normalizedUpperValues(values []string) []string {
+func normalizedUpperValues(values []string, preserveOrder bool) []string {
 	normalized := make([]string, 0, len(values))
 	for _, value := range values {
 		if value = strings.ToUpper(strings.TrimSpace(value)); value != "" {
 			normalized = append(normalized, value)
 		}
+	}
+	if preserveOrder {
+		return normalized
 	}
 	return uniqueSorted(normalized)
 }
@@ -131,6 +141,8 @@ func flattenBatch(snapshot Snapshot, options DiffOptions) (map[string][]string, 
 		for _, operationError := range report.Errors {
 			warnings = append(warnings, fmt.Sprintf("%s %s was incomplete: %s", report.Subject.Canonical, operationError.Provider, operationError.Message))
 			switch operationError.Provider {
+			case "inspect":
+				uncertain["/reports/"+key] = true
 			case "registration":
 				blocked["registration"] = true
 			case "dns":

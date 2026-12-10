@@ -779,7 +779,11 @@ func renderDNSOperationMarkdown(builder *strings.Builder, title string, dns *DNS
 		}
 	}
 	if dns.Transfer != nil {
-		for _, record := range uniqueDNSRecords(dns.Transfer.Records) {
+		transferRecords := dns.Transfer.Records
+		if !strings.EqualFold(dns.Transfer.Method, "ixfr") {
+			transferRecords = uniqueDNSRecords(transferRecords)
+		}
+		for _, record := range transferRecords {
 			records = append(records, sectionRecord{"transfer", record})
 		}
 	}

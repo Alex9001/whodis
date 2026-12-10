@@ -1,8 +1,12 @@
 #pragma once
 
+#include <QHash>
 #include <QJsonObject>
 #include <QMainWindow>
+#include <QPointer>
 #include <QVector>
+
+#include <functional>
 
 class EngineClient;
 class QComboBox;
@@ -18,7 +22,8 @@ class BatchWindow final : public QMainWindow
     Q_OBJECT
 
 public:
-    explicit BatchWindow(EngineClient *engine, const QJsonObject &options = {}, QWidget *parent = nullptr);
+    explicit BatchWindow(EngineClient *engine, std::function<QJsonObject()> currentOptions = {},
+                         QWidget *parent = nullptr);
 
 protected:
     void closeEvent(QCloseEvent *event) override;
@@ -36,14 +41,16 @@ private slots:
 
 private:
     QStringList targetsFromEditor() const;
+    QJsonObject lookupOptions() const;
     void beginLookup(const QStringList &targets);
     void beginRetry(const QStringList &targets, const QVector<int> &indexes);
     void updateRow(int index, const QJsonObject &item);
     int rowForIndex(int index) const;
-    void finishLookup(bool canceled = false);
+    void finishLookup(bool canceled, const QString &error = {});
     void setBusy(bool busy);
+    void showExportError(const QString &message);
 
-    EngineClient *m_engine;
+    QPointer<EngineClient> m_engine;
     QPlainTextEdit *m_targets;
     QComboBox *m_mode;
     QSpinBox *m_workers;
@@ -57,9 +64,8 @@ private:
     QVector<QJsonObject> m_items;
     QString m_activeRequest;
     QString m_token;
-    QString m_exportRequest;
-    QString m_exportPath;
+    QHash<QString, QString> m_pendingExports;
     QString m_resultMode;
-    QJsonObject m_options;
+    std::function<QJsonObject()> m_currentOptions;
     bool m_cancelRequested = false;
 };

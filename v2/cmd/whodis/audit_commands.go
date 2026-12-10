@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -136,7 +138,7 @@ func runSnapshotCommand(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, "whodis: usage: whodis snapshot show <id|label|file>")
 			return 2
 		}
-		snapshot, err := store.Get(args[1])
+		snapshot, err := loadSnapshotReference(store, args[1])
 		if err != nil {
 			fmt.Fprintln(stderr, "whodis:", err)
 			return 2
@@ -177,7 +179,7 @@ func runSnapshotCommand(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, "whodis: usage: whodis snapshot import <file> [--label <label>]")
 			return 2
 		}
-		snapshot, err := store.Get(args[1])
+		snapshot, err := audit.ReadSnapshotFile(args[1])
 		if err != nil {
 			fmt.Fprintln(stderr, "whodis:", err)
 			return 2
@@ -191,7 +193,7 @@ func runSnapshotCommand(args []string, stdout, stderr io.Writer) int {
 				return 2
 			}
 		}
-		if _, err := store.Put(snapshot); err != nil {
+		if _, err := store.Put(snapshot.Sanitized()); err != nil {
 			fmt.Fprintln(stderr, "whodis:", err)
 			return 1
 		}
@@ -201,6 +203,22 @@ func runSnapshotCommand(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "whodis: unknown snapshot command", args[0])
 		return 2
 	}
+}
+
+// Only read commands accepting a file reference may consult the filesystem.
+func loadSnapshotReference(store *audit.FileStore, reference string) (audit.Snapshot, error) {
+	if filepath.Base(reference) != reference {
+		return audit.ReadSnapshotFile(reference)
+	}
+	stored, err := store.Get(reference)
+	if !errors.Is(err, os.ErrNotExist) {
+		return stored, err
+	}
+	fromFile, fileErr := audit.ReadSnapshotFile(reference)
+	if errors.Is(fileErr, os.ErrNotExist) {
+		return audit.Snapshot{}, err
+	}
+	return fromFile, fileErr
 }
 
 type diffCLIOptions struct {
@@ -273,7 +291,7 @@ func runDiffCommand(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "whodis:", err)
 		return 1
 	}
-	before, err := store.Get(options.references[0])
+	before, err := loadSnapshotReference(store, options.references[0])
 	if err != nil {
 		fmt.Fprintln(stderr, "whodis:", err)
 		return 2
@@ -298,7 +316,7 @@ func runDiffCommand(args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 	} else {
-		after, err = store.Get(options.references[1])
+		after, err = loadSnapshotReference(store, options.references[1])
 		if err != nil {
 			fmt.Fprintln(stderr, "whodis:", err)
 			return 2
@@ -339,6 +357,7 @@ type checkCLIOptions struct {
 	output      string
 	force       bool
 	timeout     time.Duration
+	timeoutSet  bool
 	jobs        int
 	save        bool
 	label       string
@@ -372,12 +391,21 @@ func runCheckCommand(args []string, stdout, stderr io.Writer, runtime cliRuntime
 		fmt.Fprintln(stderr, "whodis:", err)
 		return 1
 	}
-	requests, batch, currentStored, code, err := loadCheckBatch(options, config, configExists, store)
+	var baseline *audit.Snapshot
+	if options.against != "" {
+		snapshot, err := loadSnapshotReference(store, options.against)
+		if err != nil {
+			fmt.Fprintln(stderr, "whodis:", err)
+			return 2
+		}
+		baseline = &snapshot
+	}
+	requests, batch, currentStored, code, err := loadCheckBatch(options, config, configExists, store, baseline)
 	if err != nil {
 		fmt.Fprintln(stderr, "whodis:", err)
 		return code
 	}
-	changes, err := loadCheckChanges(options.against, requests, batch, currentStored, store)
+	changes, err := compareCheckBaseline(baseline, requests, batch, currentStored)
 	if err != nil {
 		fmt.Fprintln(stderr, "whodis:", err)
 		return 2
@@ -518,6 +546,7 @@ func (parser *checkArgParser) parseCurrent() (bool, error) {
 			return false, fmt.Errorf("--timeout must be a positive duration")
 		}
 		parser.options.timeout = duration
+		parser.options.timeoutSet = true
 	case "-j", "--jobs":
 		item, err := value("--jobs")
 		if err != nil {
@@ -580,18 +609,16 @@ func validateCheckCLIOptions(options checkCLIOptions) error {
 	return nil
 }
 
-func loadCheckBatch(options checkCLIOptions, config userConfig, configExists bool, store *audit.FileStore) ([]whodis.Request, whodis.BatchReport, *audit.Snapshot, int, error) {
+func loadCheckBatch(options checkCLIOptions, config userConfig, configExists bool, store *audit.FileStore, baseline *audit.Snapshot) ([]whodis.Request, whodis.BatchReport, *audit.Snapshot, int, error) {
 	if options.snapshot != "" {
-		snapshot, err := store.Get(options.snapshot)
+		snapshot, err := loadSnapshotReference(store, options.snapshot)
 		if err != nil {
 			return nil, whodis.BatchReport{}, nil, 2, err
 		}
 		return nil, snapshot.Batch, &snapshot, 0, nil
 	}
-	if options.active {
-		options.timeout = maxDuration(options.timeout, 30*time.Second)
-	}
-	requests := buildCheckRequests(options, config, configExists)
+	options.timeout = options.effectiveTimeout()
+	requests := buildCheckRequests(options, config, configExists, baseline)
 	engine := whodis.NewEngine(whodis.EngineOptions{Timeout: options.timeout})
 	defer engine.Close()
 	batch, err := engine.RunBatch(context.Background(), whodis.BatchRequest{Requests: requests, Workers: options.jobs})
@@ -601,46 +628,45 @@ func loadCheckBatch(options checkCLIOptions, config userConfig, configExists boo
 	return requests, batch, nil, 0, nil
 }
 
-func buildCheckRequests(options checkCLIOptions, config userConfig, configExists bool) []whodis.Request {
+func buildCheckRequests(options checkCLIOptions, config userConfig, configExists bool, baseline *audit.Snapshot) []whodis.Request {
 	operation := whodis.OperationInspect
 	if options.active {
 		operation = whodis.OperationDiagnose
 	}
-	dnssec := true
-	if configExists && config.DNSSEC != nil {
-		dnssec = *config.DNSSEC
-	}
-	dns := whodis.DNSOptions{EDNS: whodis.EDNSOptions{DNSSEC: dnssec}}
+	dns := whodis.DNSOptions{EDNS: whodis.EDNSOptions{DNSSEC: true}}
 	if configExists {
 		dns.Resolvers = append([]string(nil), config.DNSResolvers...)
 		dns.Strategy = whodis.ResolverStrategy(config.ResolverStrategy)
 	}
 	requests := make([]whodis.Request, 0, len(options.targets))
-	for _, target := range options.targets {
+	for i, target := range options.targets {
+		queryDNS := dns
+		if configExists && config.DNSSEC != nil {
+			queryDNS.EDNS.DNSSEC = *config.DNSSEC
+		} else if !options.active && baseline != nil && i < len(baseline.Requests) && baseline.Requests[i].Operation == operation {
+			// Match the saved observation's DNSSEC setting for a passive comparison.
+			queryDNS.EDNS.DNSSEC = baseline.Requests[i].DNS.EDNS.DNSSEC
+		}
 		requests = append(requests, whodis.Request{
 			Operation: operation, Target: target, Timeout: options.timeout,
 			Registration: whodis.LookupOptions{
 				Protocol: whodis.ProtocolAuto, Fallback: whodis.FallbackUnavailable, Timeout: options.timeout,
 			},
-			DNS: dns, Diagnose: whodis.DiagnoseOptions{DNS: dns, Timeout: options.timeout},
+			DNS: queryDNS, Diagnose: whodis.DiagnoseOptions{DNS: queryDNS, Timeout: options.timeout},
 		})
 	}
 	return requests
 }
 
-func loadCheckChanges(against string, requests []whodis.Request, batch whodis.BatchReport, currentStored *audit.Snapshot, store *audit.FileStore) (*audit.ChangeSet, error) {
-	if against == "" {
+func compareCheckBaseline(baseline *audit.Snapshot, requests []whodis.Request, batch whodis.BatchReport, currentStored *audit.Snapshot) (*audit.ChangeSet, error) {
+	if baseline == nil {
 		return nil, nil
-	}
-	baseline, err := store.Get(against)
-	if err != nil {
-		return nil, err
 	}
 	current, err := currentCheckSnapshot(requests, batch, currentStored)
 	if err != nil {
 		return nil, err
 	}
-	changes, err := audit.Diff(baseline, current, audit.DiffOptions{})
+	changes, err := audit.Diff(*baseline, current, audit.DiffOptions{})
 	if err != nil {
 		return nil, err
 	}
@@ -738,21 +764,42 @@ func postCheckWebhook(endpoint string, check audit.CheckReport) error {
 	// #nosec G704 -- endpoint is explicitly selected by the local CLI user.
 	request, err := http.NewRequestWithContext(context.Background(), http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
-		return err
+		return fmt.Errorf("invalid webhook URL")
 	}
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("User-Agent", "whodis/"+resolvedVersion())
 	// #nosec G704 -- intentional delivery to the user-selected webhook.
-	response, err := (&http.Client{Timeout: 10 * time.Second}).Do(request)
+	response, err := (&http.Client{Timeout: 10 * time.Second, CheckRedirect: checkWebhookRedirect}).Do(request)
 	if err != nil {
-		return err
+		return fmt.Errorf("request to webhook host %q failed", request.URL.Hostname())
 	}
 	defer response.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 64<<10))
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return fmt.Errorf("server returned %s", response.Status)
+		return fmt.Errorf("server returned HTTP %d", response.StatusCode)
 	}
 	return nil
+}
+
+func checkWebhookRedirect(next *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return fmt.Errorf("too many webhook redirects")
+	}
+	source := via[0].URL
+	if next.URL.Scheme != source.Scheme || !strings.EqualFold(next.URL.Hostname(), source.Hostname()) || webhookPort(next.URL) != webhookPort(source) {
+		return fmt.Errorf("cross-origin webhook redirect")
+	}
+	return nil
+}
+
+func webhookPort(u *url.URL) string {
+	if port := u.Port(); port != "" {
+		return port
+	}
+	if u.Scheme == "https" {
+		return "443"
+	}
+	return "80"
 }
 
 func renderHumanDiff(changes audit.ChangeSet) string {
@@ -908,48 +955,17 @@ func writeProtectedJSON(path string, value any) error {
 	if path == "" || path == "-" {
 		return fmt.Errorf("snapshot export requires a file path")
 	}
-	// #nosec G703 -- snapshot export intentionally accepts a user-selected output path.
-	if _, err := os.Stat(path); err == nil {
-		return fmt.Errorf("could not export %s: file exists", path)
-	} else if !os.IsNotExist(err) {
-		return fmt.Errorf("could not inspect %s: %w", path, err)
-	}
-	payload, err := json.MarshalIndent(value, "", "  ")
+	writer, commit, err := openOutput(path, false, nil)
 	if err != nil {
 		return err
 	}
-	payload = append(payload, '\n')
-	directory := filepath.Dir(path)
-	temporary, err := os.CreateTemp(directory, ".snapshot-export-*.tmp")
-	if err != nil {
+	defer abortOutput(writer)
+	encoder := json.NewEncoder(writer)
+	encoder.SetIndent("", "  ")
+	if err := encoder.Encode(value); err != nil {
 		return err
 	}
-	temporaryPath := temporary.Name()
-	committed := false
-	defer func() {
-		_ = temporary.Close()
-		if !committed {
-			// #nosec G703 -- temporaryPath is captured directly from CreateTemp.
-			_ = os.Remove(temporaryPath)
-		}
-	}()
-	if err := temporary.Chmod(0o600); err != nil {
-		return err
-	}
-	if _, err := temporary.Write(payload); err != nil {
-		return err
-	}
-	if err := temporary.Sync(); err != nil {
-		return err
-	}
-	if err := temporary.Close(); err != nil {
-		return err
-	}
-	if err := replaceConfigFile(temporaryPath, path); err != nil {
-		return err
-	}
-	committed = true
-	return nil
+	return commit()
 }
 
 func containsArgument(values []string, wanted string) bool {
@@ -971,9 +987,9 @@ func withoutArguments(values []string, omitted ...string) []string {
 	return result
 }
 
-func maxDuration(left, right time.Duration) time.Duration {
-	if left > right {
-		return left
+func (options checkCLIOptions) effectiveTimeout() time.Duration {
+	if options.active && !options.timeoutSet {
+		return 30 * time.Second
 	}
-	return right
+	return options.timeout
 }

@@ -50,6 +50,10 @@ if(APPLE AND WHODIS_MACOS_ICON)
 endif()
 target_link_libraries(whodis-gui PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets)
 target_compile_definitions(whodis-gui PRIVATE WHODIS_GUI_VERSION="${WHODIS_VERSION}")
+if(UNIX)
+    set(WHODIS_ENGINE_LIBEXEC_DIR "${CMAKE_INSTALL_FULL_LIBEXECDIR}/whodis")
+    target_compile_definitions(whodis-gui PRIVATE WHODIS_ENGINE_LIBEXEC_DIR="${WHODIS_ENGINE_LIBEXEC_DIR}")
+endif()
 set_target_properties(whodis-gui PROPERTIES
     OUTPUT_NAME "whodis-gui"
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
@@ -83,8 +87,25 @@ add_custom_command(
     VERBATIM
 )
 add_custom_target(whodis-gui-engine ALL DEPENDS "${WHODIS_ENGINE_OUTPUT}")
-add_dependencies(whodis-gui whodis-gui-engine)
+get_property(WHODIS_MULTI_CONFIG GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+if(APPLE)
+    set(WHODIS_ENGINE_STAGE_DIR "$<TARGET_BUNDLE_CONTENT_DIR:whodis-gui>/Helpers")
+elseif(WIN32 AND WHODIS_MULTI_CONFIG)
+    set(WHODIS_ENGINE_STAGE_DIR "$<TARGET_FILE_DIR:whodis-gui>")
+endif()
+if(DEFINED WHODIS_ENGINE_STAGE_DIR)
+    add_custom_target(whodis-gui-stage-engine
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${WHODIS_ENGINE_STAGE_DIR}"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${WHODIS_ENGINE_OUTPUT}" "${WHODIS_ENGINE_STAGE_DIR}/"
+        VERBATIM
+    )
+    add_dependencies(whodis-gui-stage-engine whodis-gui-engine)
+    add_dependencies(whodis-gui whodis-gui-stage-engine)
+else()
+    add_dependencies(whodis-gui whodis-gui-engine)
+endif()
 
+# On macOS this installs the whole bundle, including the staged helper.
 install(TARGETS whodis-gui
     BUNDLE DESTINATION .
     RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
@@ -131,6 +152,9 @@ if(BUILD_TESTING)
     )
     target_include_directories(whodis-gui-tests PRIVATE src)
     target_compile_definitions(whodis-gui-tests PRIVATE WHODIS_GUI_VERSION="${WHODIS_VERSION}")
+    if(UNIX)
+        target_compile_definitions(whodis-gui-tests PRIVATE WHODIS_ENGINE_LIBEXEC_DIR="${WHODIS_ENGINE_LIBEXEC_DIR}")
+    endif()
     target_link_libraries(whodis-gui-tests PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Test)
     add_test(NAME whodis-gui-widgets COMMAND whodis-gui-tests)
     set_tests_properties(whodis-gui-widgets PROPERTIES

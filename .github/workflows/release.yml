@@ -7,7 +7,7 @@ on:
       version:
         description: Version identity used by non-publishing preflight packages
         required: true
-        default: 2.5.6
+        default: 2.5.7
       publish:
         description: Publish verified assets to GitHub Releases (requires a pushed v-tag)
         required: true
@@ -203,46 +203,11 @@ jobs:
         uses: anchore/sbom-action/download-syft@3ad7283483fc7af8ff2b4ea19663c2d5ca935e26 # v0.24.2
         with:
           syft-version: ${{ env.SYFT_VERSION }}
-      - name: Build and deploy
+      - name: Package and test the Windows installer
         shell: pwsh
-        run: |
-          $version = $env:WHODIS_BUILD_VERSION.TrimStart('v')
-          cmake -S desktop -B build-gui -G Ninja `
-            -DCMAKE_BUILD_TYPE=Release `
-            -DCMAKE_INSTALL_PREFIX="$PWD/stage" `
-            -DWHODIS_VERSION="$version" `
-            -DBUILD_TESTING=ON
-          cmake --build build-gui --parallel
-          $env:QT_QPA_PLATFORM = "offscreen"
-          ctest --test-dir build-gui --output-on-failure
-          cmake --install build-gui
-          windeployqt --release --no-translations "$PWD/stage/bin/whodis-gui.exe"
-          Copy-Item README.md, LICENSE, desktop/packaging/THIRD_PARTY_NOTICES.md -Destination "$PWD/stage/bin"
-          Copy-Item "$PWD/desktop/packaging/qt-licenses" -Destination "$PWD/stage/bin/Qt-Licenses" -Recurse
-          bash scripts/collect-go-licenses.sh stage/bin/Go-Licenses
-          if (-not (Test-Path "$PWD/stage/bin/Qt-Licenses/LGPL-3.0-only.txt") -or
-              -not (Test-Path "$PWD/stage/bin/Qt-Licenses/GPL-3.0-only.txt")) {
-            throw "The deployed Windows package is missing Qt license texts."
-          }
-          New-Item -ItemType Directory -Path release-assets | Out-Null
-          $sbomPath = "$PWD/release-assets/whodis-gui_windows_${{ matrix.arch }}.sbom.json"
-          syft "dir:$PWD/stage/bin" --output "spdx-json=$sbomPath"
-          $sbom = Get-Content -Raw -LiteralPath $sbomPath | ConvertFrom-Json
-          if ($sbom.packages.Count -lt 10 -or -not (Select-String -Quiet -Pattern 'whodis' -LiteralPath $sbomPath)) {
-            throw "The Windows staged-content SBOM is unexpectedly incomplete."
-          }
-          if (-not (Get-ChildItem "$PWD/stage/bin" -Recurse -Filter Qt6Core.dll)) {
-            throw "The Windows deployment is missing Qt6Core.dll."
-          }
-          Compress-Archive -Path "$PWD/stage/bin/*" `
-            -DestinationPath "release-assets/whodis-gui_windows_${{ matrix.arch }}_portable.zip"
-          $makensis = & "$PWD/scripts/install-nsis.ps1"
-          & $makensis `
-            "/DAPP_SOURCE=$PWD\stage\bin" `
-            "/DAPP_ICON=$PWD\desktop\resources\whodis.ico" `
-            "/DVERSION=$version" `
-            "/DOUTPUT_FILE=$PWD\release-assets\whodis-gui_windows_${{ matrix.arch }}_setup.exe" `
-            desktop/packaging/windows/installer.nsi
+        env:
+          BUILD_ARCH: ${{ matrix.arch }}
+        run: ./scripts/package-gui-windows.ps1 -Version $env:WHODIS_BUILD_VERSION -Arch $env:BUILD_ARCH -TestInstaller
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: whodis-gui-windows-${{ matrix.arch }}
@@ -610,7 +575,7 @@ jobs:
   publish-aur:
     name: Update AUR packages
     needs: release
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: inputs.publish && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -648,44 +613,3 @@ jobs:
         run: |
           scripts/publish-aur.sh "$GITHUB_REF_NAME" dist/checksums.txt
           scripts/publish-aur-gui.sh "$GITHUB_REF_NAME" dist/checksums.txt
-
-  publish-container:
-    name: Publish OCI image
-    needs: release
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
-      id-token: write
-      attestations: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - name: Sign in to GitHub Container Registry
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Generate image metadata
-        id: metadata
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
-        with:
-          images: ghcr.io/alex9001/whodis
-          tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
-      - name: Build and publish multi-architecture image
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.metadata.outputs.tags }}
-          labels: ${{ steps.metadata.outputs.labels }}
-          build-args: VERSION=${{ github.ref_name }}
-          provenance: mode=max
-          sbom: true

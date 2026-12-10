@@ -21,6 +21,7 @@
 #include <QLineEdit>
 #include <QMenuBar>
 #include <QMessageBox>
+#include <QPointer>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QRegularExpression>
@@ -31,6 +32,8 @@
 #include <QToolBar>
 #include <QUrl>
 #include <QVBoxLayout>
+
+#include <utility>
 
 MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent)
@@ -152,8 +155,8 @@ MainWindow::MainWindow(QWidget *parent)
     connect(m_batch, &QPushButton::clicked, this, &MainWindow::openBatch);
     connect(m_cancel, &QPushButton::clicked, this, &MainWindow::cancelLookup);
     connect(m_result, &ResultWidget::investigateRequested, this, [this](const QString &target) {
-        m_target->setText(target);
-        startOperation(QStringLiteral("investigate"));
+        if (!target.trimmed().isEmpty())
+            startOperation(QStringLiteral("investigate"), target);
     });
     connect(m_result, &ResultWidget::selectionAvailabilityChanged, this, &MainWindow::updateActionState);
     connect(qApp, &QApplication::focusChanged, this, [this] { updateActionState(); });
@@ -165,6 +168,7 @@ MainWindow::MainWindow(QWidget *parent)
         updateActionState();
     });
     connect(m_engine, &EngineClient::engineUnavailable, this, [this](const QString &message) {
+        m_resultToken.clear();
         statusBar()->showMessage(message);
         updateActionState();
     });
@@ -186,6 +190,11 @@ MainWindow::MainWindow(QWidget *parent)
     updateActionState();
 }
 
+MainWindow::~MainWindow()
+{
+    disconnect(qApp, nullptr, this, nullptr);
+}
+
 void MainWindow::closeEvent(QCloseEvent *event)
 {
     if (!m_lookupRequest.isEmpty())
@@ -197,21 +206,30 @@ void MainWindow::closeEvent(QCloseEvent *event)
 
 void MainWindow::scheduleValidation()
 {
+    m_parseRequest.clear();
+    m_parseInput.clear();
     m_validKind.clear();
-    m_validationTimer->start();
+    m_target->setToolTip({});
+    if (m_target->text().trimmed().isEmpty())
+        m_validationTimer->stop();
+    else
+        m_validationTimer->start();
     updateActionState();
 }
 
 void MainWindow::validateTarget()
 {
-    if (!m_engine->isReady() || m_target->text().trimmed().isEmpty())
+    const QString input = m_target->text().trimmed();
+    if (!m_engine->isReady() || input.isEmpty())
         return;
-    m_parseRequest = m_engine->request(QStringLiteral("parse"), {{QStringLiteral("input"), m_target->text().trimmed()}});
+    m_parseInput = input;
+    m_parseRequest = m_engine->request(QStringLiteral("parse"), {{QStringLiteral("input"), input}});
 }
 
 void MainWindow::runLookup()
 {
-    startOperation(QStringLiteral("registration"));
+    if (m_lookup->isEnabled())
+        startOperation(QStringLiteral("registration"));
 }
 
 void MainWindow::runDNSScan()
@@ -261,9 +279,9 @@ void MainWindow::runAXFR()
         startOperation(QStringLiteral("dns.transfer"));
 }
 
-void MainWindow::startOperation(const QString &operation)
+void MainWindow::startOperation(const QString &operation, const QString &relatedTarget)
 {
-    const QString target = m_target->text().trimmed();
+    const QString target = (relatedTarget.isEmpty() ? m_target->text() : relatedTarget).trimmed();
     if (!m_engine->isReady() || target.isEmpty() || !m_lookupRequest.isEmpty())
         return;
     QJsonObject params = m_advanced->options();
@@ -287,6 +305,8 @@ void MainWindow::startOperation(const QString &operation)
     params.insert(QStringLiteral("operation"), operation);
     m_lookupRequest = m_engine->request(QStringLiteral("run"), params);
     m_resultToken.clear();
+    if (!relatedTarget.isEmpty())
+        m_target->setText(target);
     setBusy(true);
     if (operation == QStringLiteral("investigate"))
         statusBar()->showMessage(tr("Profiling the public web stack and infrastructure…"));
@@ -306,7 +326,7 @@ void MainWindow::cancelLookup()
 
 void MainWindow::openBatch()
 {
-    auto *window = new BatchWindow(m_engine, m_advanced->options(), this);
+    auto *window = new BatchWindow(m_engine, [this] { return m_advanced->options(); }, this);
     window->setAttribute(Qt::WA_DeleteOnClose);
     window->show();
     window->raise();
@@ -356,12 +376,15 @@ void MainWindow::saveCurrent()
 {
     if (m_resultToken.isEmpty())
         return;
+    const QString token = m_resultToken;
+    const QString raw = m_result->currentRawSource();
     QString filters = tr("JSON (*.json);;NDJSON (*.ndjson);;CSV (*.csv);;YAML (*.yaml);;Markdown (*.md);;Plain text (*.txt)");
-    if (m_result->hasRawSource())
+    if (!raw.isEmpty())
         filters += tr(";;Raw response (*.raw.txt)");
     QString selectedFilter;
+    const QPointer<MainWindow> guard(this);
     const QString path = QFileDialog::getSaveFileName(this, tr("Save Whodis result"), m_result->currentTarget() + QStringLiteral(".json"), filters, &selectedFilter);
-    if (path.isEmpty())
+    if (!guard || path.isEmpty())
         return;
     QString format = QStringLiteral("json");
     if (selectedFilter.contains(QStringLiteral("YAML"), Qt::CaseInsensitive) || path.endsWith(QStringLiteral(".yaml"), Qt::CaseInsensitive) || path.endsWith(QStringLiteral(".yml"), Qt::CaseInsensitive))
@@ -376,25 +399,30 @@ void MainWindow::saveCurrent()
         format = QStringLiteral("plain");
     if (selectedFilter.contains(QStringLiteral("Raw"), Qt::CaseInsensitive) || path.endsWith(QStringLiteral(".raw.txt"), Qt::CaseInsensitive)) {
         QSaveFile file(path);
-        const QByteArray content = m_result->currentRawSource().toUtf8();
+        const QByteArray content = raw.toUtf8();
         if (content.isEmpty() || !file.open(QIODevice::WriteOnly) || file.write(content) != content.size() || !file.commit())
-            QMessageBox::warning(this, tr("Could not save"), file.errorString());
+            showSaveError(file.errorString());
         else
             statusBar()->showMessage(tr("Saved %1").arg(QFileInfo(path).fileName()), 5000);
         return;
     }
-    m_exportPath = path;
-    m_exportRequest = m_engine->request(QStringLiteral("export"), {{QStringLiteral("token"), m_resultToken}, {QStringLiteral("format"), format}});
+    const QString id = m_engine->request(QStringLiteral("export"), {{QStringLiteral("token"), token}, {QStringLiteral("format"), format}});
+    m_pendingExports.insert(id, path);
 }
 
 void MainWindow::handleResponse(const QString &id, const QString &method, const QJsonValue &result)
 {
     if (method == QStringLiteral("parse") && id == m_parseRequest) {
         const QJsonObject parsed = result.toObject();
+        const QString input = std::exchange(m_parseInput, {});
+        m_parseRequest.clear();
+        if (input != m_target->text().trimmed() || input != parsed.value(QStringLiteral("input")).toString())
+            return;
         m_validKind = parsed.value(QStringLiteral("subject")).toObject().value(QStringLiteral("kind")).toString();
         const QString normalized = parsed.value(QStringLiteral("normalized")).toString();
-        m_target->setToolTip(normalized == m_target->text().trimmed() ? QString() : tr("Will look up %1").arg(normalized));
-        statusBar()->clearMessage();
+        m_target->setToolTip(normalized == input ? QString() : tr("Will look up %1").arg(normalized));
+        if (m_lookupRequest.isEmpty())
+            statusBar()->clearMessage();
         updateActionState();
         return;
     }
@@ -416,23 +444,26 @@ void MainWindow::handleResponse(const QString &id, const QString &method, const 
         setBusy(false);
         return;
     }
-    if (method == QStringLiteral("export") && id == m_exportRequest) {
-        QSaveFile file(m_exportPath);
-        if (!file.open(QIODevice::WriteOnly) || file.write(result.toObject().value(QStringLiteral("content")).toString().toUtf8()) < 0 || !file.commit())
-            QMessageBox::warning(this, tr("Could not save"), file.errorString());
+    const QString path = method == QStringLiteral("export") ? m_pendingExports.take(id) : QString();
+    if (!path.isEmpty()) {
+        QSaveFile file(path);
+        const QByteArray content = result.toObject().value(QStringLiteral("content")).toString().toUtf8();
+        if (!file.open(QIODevice::WriteOnly) || file.write(content) != content.size() || !file.commit())
+            showSaveError(file.errorString());
         else
-            statusBar()->showMessage(tr("Saved %1").arg(QFileInfo(m_exportPath).fileName()), 5000);
-        m_exportRequest.clear();
-        m_exportPath.clear();
+            statusBar()->showMessage(tr("Saved %1").arg(QFileInfo(path).fileName()), 5000);
     }
 }
 
 void MainWindow::handleFailure(const QString &id, const QString &method, const QString &message)
 {
     if (method == QStringLiteral("parse") && id == m_parseRequest) {
+        m_parseRequest.clear();
+        m_parseInput.clear();
         m_validKind.clear();
         m_target->setToolTip(message);
-        statusBar()->showMessage(message);
+        if (m_lookupRequest.isEmpty())
+            statusBar()->showMessage(message);
         updateActionState();
         return;
     }
@@ -440,10 +471,17 @@ void MainWindow::handleFailure(const QString &id, const QString &method, const Q
         m_lookupRequest.clear();
         setBusy(false);
         statusBar()->showMessage(message);
-    } else if (id == m_exportRequest) {
-        m_exportRequest.clear();
-        QMessageBox::warning(this, tr("Could not save"), message);
+    } else if (method == QStringLiteral("export") && m_pendingExports.remove(id)) {
+        showSaveError(message);
     }
+}
+
+void MainWindow::showSaveError(const QString &message)
+{
+    auto *dialog = new QMessageBox(QMessageBox::Warning, tr("Could not save"), message, QMessageBox::Ok, this);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setTextFormat(Qt::PlainText);
+    dialog->open();
 }
 
 void MainWindow::handleProgress(const QJsonObject &progress)

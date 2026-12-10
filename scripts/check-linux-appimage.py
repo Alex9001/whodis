@@ -42,7 +42,8 @@ def sha256(path):
 
 def inspect_elf(root, report):
     inspected = []
-    environment = {**os.environ, 'LD_LIBRARY_PATH': str(root / 'usr/lib')}
+    locale = {**os.environ, 'LC_ALL': 'C'}
+    environment = {**locale, 'LD_LIBRARY_PATH': str(root / 'usr/lib')}
     for file in sorted(root.rglob('*')):
         if not file.is_file():
             continue
@@ -50,12 +51,12 @@ def inspect_elf(root, report):
             if stream.read(4) != b'\x7fELF':
                 continue
         require(file.resolve().is_relative_to(root.resolve()), f'ELF symlink escapes AppDir: {file}')
-        dynamic = output('readelf', '-d', str(file))
+        dynamic = output('readelf', '-d', str(file), env=locale)
         record = {'path': str(file.relative_to(root)), 'dynamic': '(NEEDED)' in dynamic}
         # Static Go executables have no dynamic symbol table; their absence is
         # valid, while every dynamically linked executable/library is audited.
         if '(NEEDED)' in dynamic or 'Dynamic section at offset' in dynamic:
-            symbols = output('objdump', '-T', str(file))
+            symbols = output('objdump', '-T', str(file), env=locale)
             for line in symbols.splitlines():
                 if '*UND*' not in line:
                     continue
@@ -67,9 +68,12 @@ def inspect_elf(root, report):
                 match = re.search(r'\[(.*)\]', line)
                 require(match is not None, f'Unrecognized runtime path: {file}: {line}')
                 for entry in match.group(1).split(':'):
-                    require(entry == '$ORIGIN' or entry.startswith('$ORIGIN/') or
-                            entry == '${ORIGIN}' or entry.startswith('${ORIGIN}/'),
+                    origin, _, suffix = entry.partition('/')
+                    require(origin in ('$ORIGIN', '${ORIGIN}'),
                             f'Non-relocatable or empty runtime path in {file}: {line}')
+                    expanded = file.resolve().parent / suffix.lstrip('/')
+                    require(expanded.resolve().is_relative_to(root.resolve()),
+                            f'Runtime path escapes AppDir in {file}: {entry}')
         if record['dynamic']:
             libraries = output('ldd', str(file), env=environment)
             require('not found' not in libraries, f'Unresolved dependency in {file}:\n{libraries}')

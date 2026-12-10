@@ -17,16 +17,21 @@ var rootTrustAnchors = []mdns.DS{
 	{Hdr: mdns.RR_Header{Name: ".", Rrtype: mdns.TypeDS, Class: mdns.ClassINET}, KeyTag: 38696, Algorithm: 8, DigestType: 2, Digest: "683D2D0ACB8C9B712A1948B27F741219298D0A450D612C483AF444A4C0FB2B16"},
 }
 
+type dnssecKeyResult struct {
+	keys  []*mdns.DNSKEY
+	state string
+	err   error
+}
+
 type dnssecValidator struct {
 	provider *nativeDNSProvider
 	resolver resolverSpec
 	options  DNSOptions
-	keys     map[string][]*mdns.DNSKEY
-	states   map[string]string
+	zones    map[string]dnssecKeyResult
 	now      time.Time
 }
 
-func (provider *nativeDNSProvider) validateDNSSEC(ctx context.Context, response *mdns.Msg, resolver resolverSpec, options DNSOptions) (string, string) {
+func (provider *nativeDNSProvider) validateDNSSEC(ctx context.Context, question mdns.Question, response *mdns.Msg, resolver resolverSpec, options DNSOptions) (string, string) {
 	if response == nil {
 		return "indeterminate", "no DNS response to validate"
 	}
@@ -37,54 +42,146 @@ func (provider *nativeDNSProvider) validateDNSSEC(ctx context.Context, response 
 			}
 		}
 	}
-	validator := &dnssecValidator{provider: provider, resolver: resolver, options: options, keys: make(map[string][]*mdns.DNSKEY), states: make(map[string]string), now: time.Now().UTC()}
+	validator := &dnssecValidator{provider: provider, resolver: resolver, options: options, zones: make(map[string]dnssecKeyResult), now: time.Now().UTC()}
 	rrsets, signatures := signedAnswerSets(response)
 	if len(rrsets) == 0 || len(signatures) == 0 {
 		return "indeterminate", "response contains no locally verifiable signed answer set"
 	}
+	if response.Rcode != mdns.RcodeSuccess || !bindAnswerSets(question, rrsets, signatures) {
+		return "indeterminate", "signed answer does not resolve the original DNS question"
+	}
 	for key, records := range rrsets {
-		covered := signatures[key]
-		if len(covered) == 0 {
-			return "bogus", "a DNSSEC answer RRset has no covering RRSIG"
-		}
-		verified := false
-		var lastErr error
-		for _, signature := range covered {
-			if !dnssecSignatureCurrent(signature, validator.now) {
-				lastErr = fmt.Errorf("answer RRSIG is outside its validity period")
-				continue
-			}
-			keys, state, err := validator.authenticatedKeys(ctx, signature.SignerName, 0)
-			if err != nil {
-				lastErr = err
-				continue
-			}
-			if state != "secure" {
-				return state, "signer does not have a secure chain to the root"
-			}
-			for _, keyRecord := range keys {
-				if signature.KeyTag != keyRecord.KeyTag() || signature.Algorithm != keyRecord.Algorithm {
-					continue
-				}
-				if err := signature.Verify(keyRecord, records); err == nil {
-					verified = true
-					break
-				} else {
-					lastErr = err
-				}
-			}
-			if verified {
-				break
-			}
-		}
-		if !verified {
-			if lastErr != nil {
-				return "bogus", lastErr.Error()
-			}
-			return "bogus", "no authenticated DNSKEY verified an answer signature"
+		state, detail := validator.validateAnswerSet(ctx, records, signatures[key])
+		if state != "secure" {
+			return state, detail
 		}
 	}
 	return "secure", "validated locally to an IANA root trust anchor"
+}
+
+func signerCovers(signature *mdns.RRSIG) bool {
+	signer, owner := signature.SignerName, signature.Hdr.Name
+	if signer == "" || !mdns.IsSubDomain(signer, owner) {
+		return false
+	}
+	switch signature.TypeCovered {
+	case mdns.TypeDS:
+		return !strings.EqualFold(owner, signer)
+	case mdns.TypeDNSKEY:
+		return strings.EqualFold(owner, signer)
+	default:
+		return true
+	}
+}
+
+// An expanded wildcard needs an authenticated denial of a closer match.
+// This positive-answer validator can verify only the literal signed owner.
+func signedOwnerMatches(sig *mdns.RRSIG) bool {
+	labels := mdns.CountLabel(sig.Hdr.Name)
+	if strings.HasPrefix(sig.Hdr.Name, "*.") {
+		labels--
+	}
+	return int(sig.Labels) == labels
+}
+
+func (validator *dnssecValidator) validateAnswerSet(ctx context.Context, records []mdns.RR, signatures []*mdns.RRSIG) (string, string) {
+	uncertain := false
+	for _, sig := range signatures {
+		if !signerCovers(sig) || !dnssecSignatureCurrent(sig, validator.now) {
+			continue
+		}
+		if !signedOwnerMatches(sig) {
+			uncertain = true
+			continue
+		}
+		keys, state, err := validator.authenticatedKeys(ctx, sig.SignerName, 0)
+		if state == "indeterminate" {
+			uncertain = true
+		}
+		if err != nil || state != "secure" {
+			continue
+		}
+		if verifyRRSetWithKeys(records, []*mdns.RRSIG{sig}, keys, validator.now) {
+			return "secure", ""
+		}
+	}
+	if uncertain {
+		return "indeterminate", "signer does not have a verifiable chain to the root"
+	}
+	return "bogus", "no authenticated DNSKEY verified an authorized answer signature"
+}
+
+// Bind every answer set to the original question. A DNAME can generate an
+// unsigned CNAME whose owner and target are determined by the signed DNAME.
+func bindAnswerSets(q mdns.Question, sets map[string][]mdns.RR, sigs map[string][]*mdns.RRSIG) bool {
+	for _, records := range sets {
+		for _, rr := range records {
+			if rr.Header().Class != q.Qclass {
+				return false
+			}
+		}
+	}
+	used := make(map[string]bool)
+	name := mdns.CanonicalName(q.Name)
+	for hop := 0; hop < 32; hop++ {
+		targetKey := rrsetKey(name, q.Qtype)
+		aliasKey := rrsetKey(name, mdns.TypeCNAME)
+		alias := sets[aliasKey]
+		dnameKey, next := dnameRewrite(name, sets)
+		if dnameKey != "" {
+			used[dnameKey] = true
+			if len(alias) > 0 {
+				if len(alias) != 1 || !strings.EqualFold(alias[0].(*mdns.CNAME).Target, next) {
+					return false
+				}
+				if len(sigs[aliasKey]) == 0 {
+					delete(sets, aliasKey)
+				} else {
+					used[aliasKey] = true
+				}
+			}
+			if q.Qtype == mdns.TypeCNAME && len(alias) > 0 {
+				return len(used) == len(sets)
+			}
+			name = next
+			continue
+		}
+		if len(sets[targetKey]) > 0 {
+			used[targetKey] = true
+			return len(used) == len(sets)
+		}
+		if q.Qtype == mdns.TypeANY {
+			for key, records := range sets {
+				if strings.EqualFold(records[0].Header().Name, name) {
+					used[key] = true
+				}
+			}
+			return len(used) > 0 && len(used) == len(sets)
+		}
+		if len(alias) != 1 || used[aliasKey] {
+			return false
+		}
+		used[aliasKey] = true
+		name = mdns.CanonicalName(alias[0].(*mdns.CNAME).Target)
+	}
+	return false
+}
+
+func dnameRewrite(name string, sets map[string][]mdns.RR) (string, string) {
+	for _, offset := range mdns.Split(name) {
+		if offset == 0 {
+			continue
+		}
+		key := rrsetKey(name[offset:], mdns.TypeDNAME)
+		if records := sets[key]; len(records) == 1 {
+			target := mdns.CanonicalName(records[0].(*mdns.DNAME).Target)
+			next := mdns.Fqdn(name[:offset] + strings.TrimSuffix(target, "."))
+			if _, valid := mdns.IsDomainName(next); valid {
+				return key, next
+			}
+		}
+	}
+	return "", ""
 }
 
 func signedAnswerSets(message *mdns.Msg) (map[string][]mdns.RR, map[string][]*mdns.RRSIG) {
@@ -114,24 +211,26 @@ func (validator *dnssecValidator) authenticatedKeys(ctx context.Context, zone st
 	if depth > 24 {
 		return nil, "indeterminate", fmt.Errorf("DNSSEC chain exceeded delegation limit")
 	}
-	if keys, ok := validator.keys[zone]; ok {
-		return keys, validator.states[zone], nil
+	if result, ok := validator.zones[zone]; ok {
+		return result.keys, result.state, result.err
 	}
+	keys, state, err := validator.loadKeys(ctx, zone, depth)
+	validator.zones[zone] = dnssecKeyResult{keys, state, err}
+	return keys, state, err
+}
+
+func (validator *dnssecValidator) loadKeys(ctx context.Context, zone string, depth int) ([]*mdns.DNSKEY, string, error) {
 	response, err := validator.query(ctx, zone, mdns.TypeDNSKEY)
 	if err != nil {
 		return nil, "indeterminate", err
 	}
 	keys, signatures := dnskeyRecords(response, zone)
-	if len(keys) == 0 {
-		return nil, "bogus", fmt.Errorf("%s returned no DNSKEY records", zone)
-	}
 	if zone == "." {
 		for _, key := range keys {
 			if !matchesAnyDS(key, rootTrustAnchors) {
 				continue
 			}
 			if verifiesDNSKEYSet(key, keys, signatures, validator.now) {
-				validator.keys[zone], validator.states[zone] = keys, "secure"
 				return keys, "secure", nil
 			}
 		}
@@ -144,30 +243,45 @@ func (validator *dnssecValidator) authenticatedKeys(ctx context.Context, zone st
 	}
 	dsRecords, dsSignatures := dsRecords(dsResponse, zone)
 	if len(dsRecords) == 0 {
-		validator.states[zone] = "indeterminate"
 		return keys, "indeterminate", nil
 	}
-	parent := parentDNSZone(zone)
-	for _, signature := range dsSignatures {
-		if signature.SignerName != "" && dnssecSignatureCurrent(signature, validator.now) {
-			parent = strings.ToLower(mdns.Fqdn(signature.SignerName))
-			break
-		}
-	}
-	parentKeys, state, err := validator.authenticatedKeys(ctx, parent, depth+1)
-	if err != nil || state != "secure" {
+	if state, err := validator.authenticatedDS(ctx, dsRecords, dsSignatures, depth); state != "secure" {
 		return nil, state, err
-	}
-	if !verifyRRSetWithKeys(dsRRs(dsRecords), dsSignatures, parentKeys, validator.now) {
-		return nil, "bogus", fmt.Errorf("DS RRset for %s did not verify with authenticated parent keys", zone)
 	}
 	for _, key := range keys {
 		if matchesAnyDS(key, dsRecords) && verifiesDNSKEYSet(key, keys, signatures, validator.now) {
-			validator.keys[zone], validator.states[zone] = keys, "secure"
 			return keys, "secure", nil
 		}
 	}
 	return nil, "bogus", fmt.Errorf("DNSKEY set for %s did not match its authenticated DS records", zone)
+}
+
+func (validator *dnssecValidator) authenticatedDS(ctx context.Context, ds []mdns.DS, signatures []*mdns.RRSIG, depth int) (string, error) {
+	if len(signatures) == 0 {
+		return "indeterminate", fmt.Errorf("no DS signature identifies a parent zone")
+	}
+	records := dsRRs(ds)
+	var uncertain error
+	for _, sig := range signatures {
+		if !signerCovers(sig) || !dnssecSignatureCurrent(sig, validator.now) {
+			continue
+		}
+		keys, state, err := validator.authenticatedKeys(ctx, sig.SignerName, depth+1)
+		if state == "indeterminate" {
+			uncertain = err
+			if uncertain == nil {
+				uncertain = fmt.Errorf("no authenticated parent keys for %s", sig.SignerName)
+			}
+			continue
+		}
+		if err == nil && state == "secure" && verifyRRSetWithKeys(records, []*mdns.RRSIG{sig}, keys, validator.now) {
+			return "secure", nil
+		}
+	}
+	if uncertain != nil {
+		return "indeterminate", uncertain
+	}
+	return "bogus", fmt.Errorf("no DS signature verified with authenticated parent keys")
 }
 
 func (validator *dnssecValidator) query(ctx context.Context, name string, recordType uint16) (*mdns.Msg, error) {
@@ -179,16 +293,22 @@ func (validator *dnssecValidator) query(ctx context.Context, name string, record
 	edns.DNSSEC = true
 	applyEDNS(message, edns)
 	response, _, err := validator.provider.exchangeMessage(ctx, message, validator.resolver)
+	if err == nil && response.Rcode != mdns.RcodeSuccess && response.Rcode != mdns.RcodeNameError {
+		return nil, fmt.Errorf("%s lookup for %s returned %s", dnsTypeName(recordType), name, mdns.RcodeToString[response.Rcode])
+	}
 	return response, err
 }
 
 func dnskeyRecords(message *mdns.Msg, zone string) ([]*mdns.DNSKEY, []*mdns.RRSIG) {
 	var keys []*mdns.DNSKEY
 	var signatures []*mdns.RRSIG
-	if message == nil {
+	if message == nil || message.Rcode != mdns.RcodeSuccess {
 		return keys, signatures
 	}
 	for _, record := range message.Answer {
+		if record.Header().Class != mdns.ClassINET {
+			continue
+		}
 		switch value := record.(type) {
 		case *mdns.DNSKEY:
 			if strings.EqualFold(value.Hdr.Name, zone) {
@@ -206,10 +326,13 @@ func dnskeyRecords(message *mdns.Msg, zone string) ([]*mdns.DNSKEY, []*mdns.RRSI
 func dsRecords(message *mdns.Msg, zone string) ([]mdns.DS, []*mdns.RRSIG) {
 	var records []mdns.DS
 	var signatures []*mdns.RRSIG
-	if message == nil {
+	if message == nil || message.Rcode != mdns.RcodeSuccess {
 		return records, signatures
 	}
 	for _, record := range message.Answer {
+		if record.Header().Class != mdns.ClassINET {
+			continue
+		}
 		switch value := record.(type) {
 		case *mdns.DS:
 			if strings.EqualFold(value.Hdr.Name, zone) {
@@ -266,7 +389,7 @@ func verifiesDNSKEYSet(key *mdns.DNSKEY, records []*mdns.DNSKEY, signatures []*m
 
 func verifyRRSetWithKeys(records []mdns.RR, signatures []*mdns.RRSIG, keys []*mdns.DNSKEY, now time.Time) bool {
 	for _, signature := range signatures {
-		if !dnssecSignatureCurrent(signature, now) {
+		if !signerCovers(signature) || !signedOwnerMatches(signature) || !dnssecSignatureCurrent(signature, now) {
 			continue
 		}
 		for _, key := range keys {
@@ -279,12 +402,10 @@ func verifyRRSetWithKeys(records []mdns.RR, signatures []*mdns.RRSIG, keys []*md
 }
 
 func parentDNSZone(zone string) string {
-	zone = strings.TrimSuffix(strings.ToLower(zone), ".")
-	if zone == "" {
+	zone = mdns.CanonicalName(zone)
+	off, end := mdns.NextLabel(zone, 0)
+	if end {
 		return "."
 	}
-	if index := strings.IndexByte(zone, '.'); index >= 0 {
-		return zone[index+1:] + "."
-	}
-	return "."
+	return zone[off:]
 }

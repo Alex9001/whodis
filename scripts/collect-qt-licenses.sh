@@ -25,7 +25,10 @@ if [ -z "$license_dir" ]; then
     done
 fi
 
-mkdir -p "$output_dir"
+destination=$output_dir
+output_dir=$(mktemp -d)
+trap 'rm -rf -- "$output_dir"' EXIT
+trap 'exit 1' HUP INT TERM
 found=false
 if [ -n "$license_dir" ] && [ -d "$license_dir" ]; then
     for license_file in "$license_dir"/*; do
@@ -53,18 +56,12 @@ if [ "$found" = false ]; then
     fi
 fi
 
-[ "$found" = true ] || {
-    echo "collect-qt-licenses: could not find Qt license material" >&2
-    exit 1
-}
-
-test -f "$output_dir/LGPL-3.0-only.txt" || {
-    echo "collect-qt-licenses: LGPL-3.0-only.txt is missing" >&2
-    exit 1
-}
-test -f "$output_dir/GPL-3.0-only.txt" || {
-    echo "collect-qt-licenses: GPL-3.0-only.txt is missing" >&2
-    exit 1
-}
-
-echo "Collected Qt license material in $output_dir"
+for license in LGPL-3.0-only.txt GPL-3.0-only.txt; do
+    if [ ! -s "$output_dir/$license" ]; then
+        cp -f -- "$script_dir/../desktop/packaging/qt-licenses/$license" "$output_dir/$license"
+    fi
+    [ -s "$output_dir/$license" ] || { echo "Missing Qt license: $license" >&2; exit 1; }
+done
+mkdir -p -- "$destination"
+cp -f -- "$output_dir"/* "$destination/"
+echo "Collected Qt license material in $destination"

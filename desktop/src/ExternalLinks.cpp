@@ -80,16 +80,17 @@ bool startLinuxHostBrowser(const QUrl &url)
 
 void showOpenFailure(const QUrl &url, QWidget *parent)
 {
-    QMessageBox message(QMessageBox::Warning,
-                        QCoreApplication::translate("ExternalLinks", "Could not open link"),
-                        QCoreApplication::translate(
-                            "ExternalLinks",
-                            "Whodis could not start the default web browser. Copy this address and open it manually:\n\n%1")
-                            .arg(url.toString()),
-                        QMessageBox::Ok, parent);
-    message.setTextFormat(Qt::PlainText);
-    message.setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
-    message.exec();
+    auto *message = new QMessageBox(
+        QMessageBox::Warning, QCoreApplication::translate("ExternalLinks", "Could not open link"),
+        QCoreApplication::translate(
+            "ExternalLinks",
+            "Whodis could not start the default web browser. Copy this address and open it manually:\n\n%1")
+            .arg(url.toString()),
+        QMessageBox::Ok, parent);
+    message->setAttribute(Qt::WA_DeleteOnClose);
+    message->setTextFormat(Qt::PlainText);
+    message->setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
+    message->open();
 }
 
 }

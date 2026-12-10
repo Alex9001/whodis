@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -13,6 +14,8 @@ import (
 
 	"github.com/Alex9001/whodis/v2"
 )
+
+const maxSnapshotBytes = 16 << 20
 
 var snapshotIDPattern = regexp.MustCompile(`^snap_[0-9]{8}T[0-9]{6}Z_[0-9a-f]{8}$`)
 
@@ -76,27 +79,22 @@ func (store *FileStore) Put(snapshot Snapshot) (string, error) {
 		}
 	}
 	path := filepath.Join(store.Directory, snapshot.ID+".whodis.json")
-	if _, err := os.Stat(path); err == nil {
-		return "", fmt.Errorf("snapshot %s already exists", snapshot.ID)
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return "", err
-	}
 	payload, err := json.MarshalIndent(snapshot, "", "  ")
 	if err != nil {
 		return "", err
 	}
 	payload = append(payload, '\n')
+	if len(payload) > maxSnapshotBytes {
+		return "", fmt.Errorf("snapshot exceeds %d bytes", maxSnapshotBytes)
+	}
 	temporary, err := os.CreateTemp(store.Directory, ".snapshot-*.tmp")
 	if err != nil {
 		return "", err
 	}
 	temporaryPath := temporary.Name()
-	committed := false
 	defer func() {
 		_ = temporary.Close()
-		if !committed {
-			_ = os.Remove(temporaryPath)
-		}
+		_ = os.Remove(temporaryPath)
 	}()
 	if err := temporary.Chmod(0o600); err != nil {
 		return "", err
@@ -110,10 +108,9 @@ func (store *FileStore) Put(snapshot Snapshot) (string, error) {
 	if err := temporary.Close(); err != nil {
 		return "", err
 	}
-	if err := os.Rename(temporaryPath, path); err != nil {
+	if err := os.Link(temporaryPath, path); err != nil {
 		return "", err
 	}
-	committed = true
 	return path, nil
 }
 
@@ -122,12 +119,12 @@ func (store *FileStore) Get(reference string) (Snapshot, error) {
 	if reference == "" {
 		return Snapshot{}, fmt.Errorf("snapshot reference is required")
 	}
-	if info, err := os.Stat(reference); err == nil && !info.IsDir() {
-		return readSnapshot(reference)
-	}
-	direct := filepath.Join(store.Directory, strings.TrimSuffix(reference, ".whodis.json")+".whodis.json")
-	if snapshot, err := readSnapshot(direct); err == nil {
-		return snapshot, nil
+	id := strings.TrimSuffix(reference, ".whodis.json")
+	if snapshotIDPattern.MatchString(id) {
+		snapshot, err := store.readID(id)
+		if !errors.Is(err, os.ErrNotExist) {
+			return snapshot, err
+		}
 	}
 	items, err := store.List()
 	if err != nil {
@@ -135,10 +132,10 @@ func (store *FileStore) Get(reference string) (Snapshot, error) {
 	}
 	for _, item := range items {
 		if strings.EqualFold(item.Label, reference) {
-			return readSnapshot(item.Path)
+			return store.readID(item.ID)
 		}
 	}
-	return Snapshot{}, fmt.Errorf("snapshot %q was not found", reference)
+	return Snapshot{}, fmt.Errorf("snapshot %q was not found: %w", reference, os.ErrNotExist)
 }
 
 func (store *FileStore) List() ([]Metadata, error) {
@@ -154,12 +151,12 @@ func (store *FileStore) List() ([]Metadata, error) {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".whodis.json") {
 			continue
 		}
-		path := filepath.Join(store.Directory, entry.Name())
-		snapshot, err := readSnapshot(path)
+		id := strings.TrimSuffix(entry.Name(), ".whodis.json")
+		snapshot, err := store.readID(id)
 		if err != nil {
 			continue
 		}
-		metadata := Metadata{ID: snapshot.ID, Label: snapshot.Label, CreatedAt: snapshot.CreatedAt, Path: path}
+		metadata := Metadata{ID: snapshot.ID, Label: snapshot.Label, CreatedAt: snapshot.CreatedAt, Path: filepath.Join(store.Directory, entry.Name())}
 		for _, report := range snapshot.Batch.Reports {
 			metadata.Targets = appendUnique(metadata.Targets, report.Subject.Canonical)
 			metadata.Operations = appendUniqueOperation(metadata.Operations, report.Operation)
@@ -182,8 +179,20 @@ func (store *FileStore) Remove(reference string) error {
 	return nil
 }
 
-func readSnapshot(path string) (Snapshot, error) {
-	payload, err := os.ReadFile(path) // #nosec G304 -- importing an explicitly selected snapshot file is intentional.
+func (store *FileStore) readID(id string) (Snapshot, error) {
+	if !snapshotIDPattern.MatchString(id) {
+		return Snapshot{}, fmt.Errorf("invalid snapshot ID")
+	}
+	snapshot, err := ReadSnapshotFile(filepath.Join(store.Directory, id+".whodis.json"))
+	if err == nil && snapshot.ID != id {
+		return Snapshot{}, fmt.Errorf("snapshot ID does not match filename")
+	}
+	return snapshot, err
+}
+
+// ReadSnapshotFile opens an explicit file independently of the snapshot store.
+func ReadSnapshotFile(path string) (Snapshot, error) {
+	payload, err := readRegularFile(path, maxSnapshotBytes, false)
 	if err != nil {
 		return Snapshot{}, err
 	}
@@ -195,6 +204,40 @@ func readSnapshot(path string) (Snapshot, error) {
 		return Snapshot{}, fmt.Errorf("invalid snapshot %s: %w", path, err)
 	}
 	return snapshot, nil
+}
+
+func readRegularFile(path string, maximum int64, followLinks bool) ([]byte, error) {
+	stat := os.Lstat
+	flags := os.O_RDONLY | nonblockingReadFlag
+	if followLinks {
+		stat = os.Stat
+	} else {
+		flags |= noFollowFlag
+	}
+	info, err := stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > maximum {
+		return nil, fmt.Errorf("%s must be a regular file of at most %d bytes", path, maximum)
+	}
+	file, err := os.OpenFile(path, flags, 0) // #nosec G304 -- caller explicitly validates store ID or selects a user-supplied policy/snapshot file, verified regular.
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	opened, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
+		return nil, fmt.Errorf("%s changed while opening", path)
+	}
+	payload, err := io.ReadAll(io.LimitReader(file, maximum+1))
+	if int64(len(payload)) > maximum {
+		return nil, fmt.Errorf("%s exceeds %d bytes", path, maximum)
+	}
+	return payload, err
 }
 
 func validateSnapshot(snapshot Snapshot) error {

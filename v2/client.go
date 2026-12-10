@@ -93,6 +93,9 @@ func ParseTarget(input string) (Target, error) {
 	}
 
 	if addr, err := netip.ParseAddr(original); err == nil {
+		if addr.Zone() != "" {
+			return Target{}, lookupError(ErrorInvalidInput, "scoped IPv6 addresses are invalid registration targets", nil)
+		}
 		return Target{Original: original, Canonical: addr.String(), Kind: KindIP}, nil
 	}
 	if prefix, err := netip.ParsePrefix(original); err == nil {

@@ -110,7 +110,7 @@ func renderPlain(result LookupResult) string {
 	var builder strings.Builder
 	line := func(label, value string) {
 		if value != "" {
-			fmt.Fprintf(&builder, "%s: %s\n", label, safeText(value))
+			fmt.Fprintf(&builder, "%s: %s\n", safeText(label), safeText(value))
 		}
 	}
 	line("Query", result.Query.Canonical)

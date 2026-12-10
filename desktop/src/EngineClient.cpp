@@ -5,24 +5,47 @@
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QPointer>
 #include <QStandardPaths>
+
+#include <utility>
 
 namespace {
 constexpr int supportedProtocolVersion = 5;
+constexpr int helloTimeoutMs = 15000;
+constexpr qsizetype maximumFrameBytes = 64 * 1024 * 1024;
+
+QString executablePath(const QString &candidate)
+{
+    const QFileInfo info(candidate);
+    if (candidate.isEmpty() || !info.isFile() || !info.isExecutable())
+        return {};
+    return info.canonicalFilePath();
+}
 }
 
 EngineClient::EngineClient(QObject *parent)
     : QObject(parent)
 {
     m_process.setProcessChannelMode(QProcess::SeparateChannels);
+    m_helloTimer.setSingleShot(true);
+    m_helloTimer.setInterval(helloTimeoutMs);
+    connect(&m_helloTimer, &QTimer::timeout, this, [this] {
+        stopEngine(tr("The Whodis engine did not complete its handshake."));
+    });
+    connect(&m_process, &QProcess::started, this, [this] {
+        if (!m_stopping)
+            request(QStringLiteral("hello"));
+    });
     connect(&m_process, &QProcess::readyReadStandardOutput, this, &EngineClient::readOutput);
     connect(&m_process, &QProcess::readyReadStandardError, this, &EngineClient::readError);
     connect(&m_process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
             this, &EngineClient::processFinished);
-    connect(&m_process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError) {
-        if (m_process.state() == QProcess::NotRunning) {
-            emit engineUnavailable(tr("Could not start the Whodis engine: %1").arg(m_process.errorString()));
-        }
+    connect(&m_process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
+        if (error == QProcess::FailedToStart)
+            stopEngine(tr("Could not start the Whodis engine: %1").arg(m_process.errorString()));
+        else if (error == QProcess::WriteError || error == QProcess::ReadError)
+            stopEngine(tr("Could not communicate with the Whodis engine: %1").arg(m_process.errorString()));
     });
 }
 
@@ -45,18 +68,14 @@ void EngineClient::start()
 {
     if (m_process.state() != QProcess::NotRunning)
         return;
+    m_stopping = false;
     const QString engine = locateEngine();
     if (engine.isEmpty()) {
-        emit engineUnavailable(tr("The private whodis-gui-engine executable could not be found."));
+        stopEngine(tr("The private whodis-gui-engine executable could not be found."));
         return;
     }
-    m_ready = false;
+    m_helloTimer.start();
     m_process.start(engine, {});
-    if (!m_process.waitForStarted(3000)) {
-        emit engineUnavailable(tr("Could not start %1: %2").arg(engine, m_process.errorString()));
-        return;
-    }
-    request(QStringLiteral("hello"));
 }
 
 bool EngineClient::isReady() const
@@ -73,7 +92,19 @@ QString EngineClient::request(const QString &method, const QJsonObject &params)
                         {QStringLiteral("method"), method}};
     if (!params.isEmpty())
         message.insert(QStringLiteral("params"), params);
-    sendObject(message);
+    QByteArray frame = QJsonDocument(message).toJson(QJsonDocument::Compact);
+    frame.append('\n');
+    QTimer::singleShot(0, this, [this, id, frame = std::move(frame)] {
+        if (!m_methods.contains(id))
+            return;
+        if (m_stopping || m_process.state() != QProcess::Running) {
+            const QString method = m_methods.take(id);
+            emit requestFailed(id, method, tr("The Whodis engine is not running."));
+            return;
+        }
+        if (m_process.write(frame) != frame.size())
+            stopEngine(tr("Could not write to the Whodis engine."));
+    });
     return id;
 }
 
@@ -84,8 +115,8 @@ void EngineClient::cancel(const QString &requestId)
 
 QString EngineClient::locateEngine() const
 {
-    const QString configured = qEnvironmentVariable("WHODIS_GUI_ENGINE");
-    if (!configured.isEmpty() && QFileInfo::exists(configured))
+    const QString configured = executablePath(qEnvironmentVariable("WHODIS_GUI_ENGINE"));
+    if (!configured.isEmpty())
         return configured;
 
     const QDir appDirectory(QCoreApplication::applicationDirPath());
@@ -99,25 +130,45 @@ QString EngineClient::locateEngine() const
         appDirectory.filePath(QStringLiteral("../Helpers/") + executableName),
         appDirectory.filePath(QStringLiteral("../lib/whodis/") + executableName),
         appDirectory.filePath(QStringLiteral("../libexec/whodis/") + executableName),
+#if defined(Q_OS_LINUX) && defined(WHODIS_ENGINE_LIBEXEC_DIR)
+        QDir(QStringLiteral(WHODIS_ENGINE_LIBEXEC_DIR)).filePath(executableName),
+#endif
         QStringLiteral("/usr/lib/whodis/") + executableName,
         QStringLiteral("/usr/libexec/whodis/") + executableName,
     };
     for (const QString &candidate : candidates) {
-        if (QFileInfo(candidate).isExecutable())
-            return QDir::cleanPath(candidate);
+        const QString path = executablePath(candidate);
+        if (!path.isEmpty())
+            return path;
     }
-    return QStandardPaths::findExecutable(executableName);
+    return executablePath(QStandardPaths::findExecutable(executableName));
 }
 
 void EngineClient::readOutput()
 {
-    m_outputBuffer += m_process.readAllStandardOutput();
-    qsizetype newline = -1;
-    while ((newline = m_outputBuffer.indexOf('\n')) >= 0) {
-        const QByteArray line = m_outputBuffer.left(newline).trimmed();
-        m_outputBuffer.remove(0, newline + 1);
-        if (!line.isEmpty())
-            processLine(line);
+    const QPointer<EngineClient> guard(this);
+    while (!m_stopping && m_process.bytesAvailable() > 0) {
+        const QByteArray chunk = m_process.read(64 * 1024);
+        if (chunk.isEmpty())
+            return;
+        qsizetype offset = 0;
+        while (offset < chunk.size()) {
+            const qsizetype newline = chunk.indexOf('\n', offset);
+            const qsizetype end = newline < 0 ? chunk.size() : newline;
+            if (end - offset > maximumFrameBytes - m_outputBuffer.size()) {
+                stopEngine(tr("The Whodis engine returned a response that was too large."));
+                return;
+            }
+            m_outputBuffer.append(chunk.constData() + offset, end - offset);
+            if (newline < 0)
+                break;
+            offset = newline + 1;
+            const QByteArray line = std::exchange(m_outputBuffer, {}).trimmed();
+            if (!line.isEmpty())
+                processLine(line);
+            if (!guard || m_stopping)
+                return;
+        }
     }
 }
 
@@ -130,65 +181,86 @@ void EngineClient::readError()
 
 void EngineClient::processFinished(int exitCode, QProcess::ExitStatus status)
 {
-    m_ready = false;
+    if (m_stopping)
+        return;
     const QString message = status == QProcess::CrashExit
         ? tr("The Whodis engine crashed.")
         : tr("The Whodis engine exited with code %1.").arg(exitCode);
-    const auto pending = m_methods;
-    m_methods.clear();
-    m_outputBuffer.clear();
-    for (auto iterator = pending.constBegin(); iterator != pending.constEnd(); ++iterator)
-        emit requestFailed(iterator.key(), iterator.value(), message);
-    if (!m_restarted) {
-        m_restarted = true;
+    const bool restart = !std::exchange(m_restarted, true);
+    const QPointer<EngineClient> guard(this);
+    stopEngine(message);
+    if (guard && restart)
         start();
-        return;
-    }
-    emit engineUnavailable(message);
 }
 
 void EngineClient::processLine(const QByteArray &line)
 {
-    QJsonParseError parseError;
-    const QJsonDocument document = QJsonDocument::fromJson(line, &parseError);
-    if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
-        emit engineUnavailable(tr("The Whodis engine returned invalid data."));
+    const QJsonObject message = QJsonDocument::fromJson(line).object();
+    const QString invalidData = tr("The Whodis engine returned invalid data.");
+    if (message.value(QStringLiteral("jsonrpc")).toString() != QStringLiteral("2.0")) {
+        stopEngine(invalidData);
         return;
     }
-    const QJsonObject message = document.object();
-    if (message.value(QStringLiteral("method")).toString() == QStringLiteral("progress")) {
-        emit progressReceived(message.value(QStringLiteral("params")).toObject());
+    const QJsonValue params = message.value(QStringLiteral("params"));
+    if (message.value(QStringLiteral("method")).toString() == QStringLiteral("progress") && params.isObject()) {
+        emit progressReceived(params.toObject());
         return;
     }
     const QString id = message.value(QStringLiteral("id")).toString();
-    const QString method = m_methods.take(id);
-    if (message.contains(QStringLiteral("error"))) {
-        emit requestFailed(id, method,
-                           message.value(QStringLiteral("error")).toObject().value(QStringLiteral("message")).toString());
+    const QJsonValue result = message.value(QStringLiteral("result"));
+    const QJsonValue error = message.value(QStringLiteral("error"));
+    const QJsonValue errorMessage = error.toObject().value(QStringLiteral("message"));
+    if (!m_methods.contains(id) || (error.isUndefined() ? !result.isObject()
+                                                       : !result.isUndefined() || !errorMessage.isString())) {
+        stopEngine(invalidData);
         return;
     }
-    const QJsonValue result = message.value(QStringLiteral("result"));
+    const QString method = m_methods.value(id);
+    const QPointer<EngineClient> guard(this);
     if (method == QStringLiteral("hello")) {
+        if (!error.isUndefined()) {
+            stopEngine(errorMessage.toString());
+            return;
+        }
         const QJsonObject hello = result.toObject();
         const int protocolVersion = hello.value(QStringLiteral("protocol_version")).toInt();
         if (protocolVersion != supportedProtocolVersion) {
-            emit engineUnavailable(tr("GUI protocol %1 is incompatible with engine protocol %2.")
-                                       .arg(supportedProtocolVersion).arg(protocolVersion));
+            stopEngine(tr("GUI protocol %1 is incompatible with engine protocol %2.")
+                           .arg(supportedProtocolVersion).arg(protocolVersion));
             return;
         }
+        m_helloTimer.stop();
         m_ready = true;
+        m_methods.remove(id);
         emit engineReady(hello.value(QStringLiteral("engine_version")).toString(), protocolVersion,
                          hello.value(QStringLiteral("investigation_link_providers")).toArray());
+    } else {
+        m_methods.remove(id);
     }
-    emit responseReceived(id, method, result);
+    if (!guard)
+        return;
+    if (error.isUndefined())
+        emit responseReceived(id, method, result);
+    else
+        emit requestFailed(id, method, errorMessage.toString());
 }
 
-void EngineClient::sendObject(const QJsonObject &message)
+void EngineClient::stopEngine(const QString &message)
 {
-    if (m_process.state() != QProcess::Running) {
-        emit engineUnavailable(tr("The Whodis engine is not running."));
+    if (m_stopping)
         return;
+    m_stopping = true;
+    m_ready = false;
+    m_helloTimer.stop();
+    const auto pending = std::exchange(m_methods, {});
+    m_outputBuffer.clear();
+    if (m_process.state() != QProcess::NotRunning)
+        m_process.kill();
+    const QPointer<EngineClient> guard(this);
+    for (auto iterator = pending.constBegin(); iterator != pending.constEnd(); ++iterator) {
+        emit requestFailed(iterator.key(), iterator.value(), message);
+        if (!guard)
+            return;
     }
-    m_process.write(QJsonDocument(message).toJson(QJsonDocument::Compact));
-    m_process.write("\n");
+    emit engineUnavailable(message);
 }
